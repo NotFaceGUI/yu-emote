@@ -1,38 +1,44 @@
 yu-emote
 Copyright (c) 2026 NotFaceGUI
 
+yu-emote as a whole is distributed under the GNU General Public License,
+version 3 or later (GPL-3.0-or-later). See LICENSE-GPL-3.0. Files originally
+authored for this project remain available under the MIT OR Apache-2.0 terms
+where their notices say so; distributing the combined work is governed by the
+GPL.
+
 This product includes software developed by third parties.
 
-1. eluna / eluna_rs (https://github.com/xmoezzz/eluna)
-   Commit 9a000293968392daa34c83f82b991f7ba25ccc29.
-   Licensed under the Mozilla Public License 2.0 (MPL-2.0).
+1. Serica (https://github.com/PorisRora/Serica)
+   Commit 8451c52a774d1b23002aa8bb65726556e39cd205.
+   Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
 
-   The complete `eluna_rs` crate source is vendored in `vendor/eluna/`,
-   together with its LICENSE and PROVENANCE.md. It is the animation runtime of
-   this project: PSB parsing, decryption, motion/timeline evaluation, mesh
-   chains, anchors, clips, joins, physics, controls and player state.
+   The complete Serica source is vendored in `vendor/serica/`, together with its
+   LICENSE and PROVENANCE.md. It is the animation core for this project: PSB
+   v2/v3/v4 parsing, MDF/body decryption, motion/timeline evaluation, mesh
+   chains, anchors, clips, joins, physics, masks, player state and the
+   official-shaped EmotePlayer API.
 
-   Local modification (documented in vendor/eluna/PROVENANCE.md):
-   `src/psb/mod.rs::read_uint_array` accepts the bare 0x0c integer-array prefix
-   used by PSB v4 (`spec: ems`) models for empty arrays.
+   Local modifications (recorded in `vendor/serica/PROVENANCE.md`):
+   - PSB v2 ordinary timelines may omit `diff`; treat absence as 0.
+   - `spec: win` RGBA4444 decodes as D3DFMT_A4R4G4B4 (alpha bits 15..12).
+   - `images.hpp` includes `<string>` so MSVC include order is not significant.
+   - `EmoteSurfaceProducer::frame_plan` exposes the current `GpuFramePlan` for
+     the host's native wgpu renderer.
 
-   MPL-2.0 text: https://www.mozilla.org/en-US/MPL/2.0/
-
-2. eluna_player (https://github.com/xmoezzz/eluna, crates/eluna_player)
-   Licensed under MIT OR Apache-2.0 by the eluna contributors.
-
-   The reference player supplied the vertex construction, texture-stage,
-   blend-table and rasterization math adapted in `src/plan.rs`, `src/soft.rs`
-   and `src/texture.rs`. Those files remain available under MIT OR Apache-2.0
-   with this attribution.
-
-3. FreeMote and the FreeMote WebGL runtime
+2. FreeMote and the FreeMote WebGL runtime
    (https://github.com/UlyssesWu/FreeMote), CC BY-NC-SA 4.0.
    Used only as a format reference and visual oracle. No code is incorporated.
 
-4. Chocola-X/NekoWebShow (https://github.com/Chocola-X/NekoWebShow), AGPL-3.0,
+3. Chocola-X/NekoWebShow (https://github.com/Chocola-X/NekoWebShow), AGPL-3.0,
    and reAAAq/KrKr2-Next (https://github.com/reAAAq/KrKr2-Next), GPL-3.0.
    Inspected as behavioral references only. No code is copied or linked.
+
+4. eluna (https://github.com/xmoezzz/eluna), MPL-2.0. This was the project's
+   previous vendored animation runtime and has been removed in the Serica
+   cutover. `src/key_search.rs` re-implements its PSB header layout, body-key
+   LCG and structural candidate filter in Rust. That derived file is
+   distributed as part of this GPL-3.0-or-later work, which MPL-2.0 permits.
 
 Facts about the official binaries (function addresses, shader variant counts,
 texture bit layout, key-string location, stdcall ABI) were obtained by
@@ -42,8 +48,13 @@ interoperability. No official code or shader source was copied.
 The `IEmoteDevice`/`IEmotePlayer` method names and argument order in
 `src/player.rs` follow the public auto-generated `iemote.h` interface header
 distributed with the E-mote SDK (mirrored in Project-AZUSA/FreeMote-SDK). It is
-used as an interface reference only; no implementation code is copied. The
-implementation is this project's own over the vendored `eluna` runtime.
+used as an interface reference only; no implementation code is copied.
+
+5. ANGLE (https://chromium.googlesource.com/angle/angle), BSD-3-Clause.
+   `demo/serica-player/third_party/angle` contains the EGL/GLES runtime DLLs and
+   generated import libraries used only by the optional Windows desktop demo.
+   See that directory's `LICENSE` and `PROVENANCE.md`. No ANGLE source is
+   vendored.
 
 Game assets used for local verification (the YU-RIS sample and the Nekopara
 `*.pure.psb` files mirrored by Chocola-X/NekoWebShow) remain the property of

@@ -1,13 +1,19 @@
 # YU-RIS host integration
 
+> **Migration note (2026-12):** the animation core is now the vendored Serica
+> C++17 runtime (`vendor/serica`, GPL-3.0-or-later). The previous `eluna`
+> runtime and the `plan`/`soft`/`gpu` renderers have been removed. This document
+> is retained for the audit trail; current API/architecture notes are in
+> `README.md` and `vendor/serica/PROVENANCE.md`.
+
 This is the contract for wiring `yu-emote` into the YU-RIS kernel. The kernel's
 M0 decision is **RGBA texture + layer transform**, not a new `Op::Emote`; this
 document describes that path.
 
 The official `IEmoteDevice`/`IEmotePlayer` method shape is preserved by the
-[`player`](official-api.md) facade. Use it for new host code; the lower-level
-`Emote` + `GpuRenderer` path below stays available for tools that already own
-the model/plan.
+[`player`](official-api.md) facade. Use it for new host code; `SericaEmote`
+remains available for tools that need raw model/timeline state or the CPU
+compositor.
 
 ## Recommended: official-shaped device/player
 
@@ -45,35 +51,37 @@ The player exposes the official vocabulary (`show`/`hide`, `set_coord`,
 [`official-api.md`](official-api.md) for the complete mapping and the
 explicitly unsupported methods.
 
-`EmotePlayer` uploads textures during creation. GPU-only hosts can call
-`player.release_decoded_textures()` immediately afterwards to drop the CPU
-copies; `render()` keeps working, `render_cpu()` then returns
-`UnsupportedFeature`. Each player currently owns its renderer state
-(pipelines/target/buffers), so multi-character sessions should create players
-off the critical path and budget accordingly. `docs/review-2026-11-11.md`
-tracks the shared-context and PSB-copy optimizations.
+`EmotePlayer::render()` executes Serica's native frame plan on the player's
+`wgpu` device. Atlases are uploaded lazily and cached by native identity;
+per-mesh vertex/uniform buffers and mask textures are reused across frames.
+`GpuStats::native` reports which path ran. A plan with a blend mode or
+mosaic/blur pass the native executor does not cover falls back to the CPU
+compositor and upload; on MSVC that fallback is much slower, so log the flag.
+
+`render_cpu()` always stays available as the deterministic oracle; it does not
+depend on the GPU target.
 
 ## Device sharing
 
 The kernel already owns `yu-render/wgpu`'s `GpuContext`. Construct the E-mote
-renderer on the same device and queue:
+device on the same device and queue:
 
 ```rust
-let mut emote_gpu = yu_emote::GpuRenderer::new(
+let mut emote_device = yu_emote::EmoteDevice::new(
     ctx.device.clone(),
     ctx.queue.clone(),
-);
+    EmoteDeviceOptions { screen: [800, 600], ..Default::default() },
+)?;
 ```
 
-`GpuRenderer` creates its own pipelines, sampler and bind-group layouts on that
-device. It does not create a second instance/adapter. Target format is
+`EmoteDevice` does not create a second instance/adapter. Target format is
 `wgpu::TextureFormat::Rgba8Unorm`, matching `yu-backend-wgpu::TARGET_FORMAT`
 and its gamma-space (non-sRGB) blending.
 
 For headless CLI/tests only:
 
 ```rust
-let (mut renderer, adapter_info) = yu_emote::GpuRenderer::headless()?;
+let (device, adapter_info) = yu_emote::EmoteDevice::headless(options)?;
 ```
 
 ## Per-model setup
@@ -82,9 +90,9 @@ let (mut renderer, adapter_info) = yu_emote::GpuRenderer::headless()?;
    object resolved by `EMOTE`).
 2. Supply the per-game key only from configuration/`YURIS_EMOTE_KEY`; never
    hard-code it in the kernel.
-3. `Emote::from_bytes(bytes, key, motion)`.
-4. `let textures = emote.textures()?;`
-5. `emote_gpu.upload_textures(&textures)?`.
+3. `emote_device.create_player(bytes, key, None)?` for the GPU path, or
+   `EmotePlayer::from_bytes(bytes, key, None, options)?` for CPU-only work.
+4. Set the canvas to the character's on-screen rectangle.
 
 The model is heavy to build (PSB parse + scene evaluation). Create it off the
 critical path or behind a loading transition.
@@ -93,33 +101,41 @@ critical path or behind a loading transition.
 
 ```rust
 // 1) Advance the native 60 Hz timeline/physics.
-emote.advance_ticks(delta_ticks)?;
+player.progress(delta_ticks)?;
 
-// 2) Evaluate the scene and build the draw plan.
-let plan = emote.plan([viewport_w, viewport_h]);
+// 2) Render the native plan and hand the texture view to the compositor.
+let frame = player.render()?;
+if !frame.stats.native {
+    // The plan used an unsupported blend/spatial feature and took the CPU
+    // fallback; record it for diagnostics.
+}
+compositor.draw(frame.view, layer_transform);
 
-// 3) Upload/encode and submit the GPU pass.
-let frame = emote_gpu.render(&plan, &textures, view)?;
-
-// 4) Hand frame.view (wgpu::TextureView) to the compositor.
+// 3) Clear the facade dirty bit after compositing.
+player.clear_modified();
 ```
 
-`view` maps model pixels to the E-mote target texture:
+Use `player.set_view(Some(view))` when the host camera should replace Serica's
+authored framing; otherwise the model's own screen/player transform is used.
 
 ```rust
-let view = soft::ViewTransform { scale, rotation: 0.0, offset };
+let view = soft::ViewTransform {
+    scale,
+    rotation: 0.0, // radians
+    offset,
+};
 ```
 
-`rotation` is in radians. `ViewTransform::player(center, coord, scale, rot)`
-builds the official player transform, and `ViewTransform::compose` folds it
-under a host camera. `EmotePlayer::set_view(Some(view))` installs a
-**screen-space** outer camera applied after the player transform; it is not a
-model-space fit. Leave it `None` for the fixed fit camera.
+`ViewTransform::player(center, coord, scale, rot)` builds the official player
+transform, and `ViewTransform::compose` folds it under a host camera.
+`EmotePlayer::set_view(Some(view))` installs a **screen-space** outer camera
+applied to Serica's player transform; it is not a model-space fit. Leave it
+`None` to keep the model's authored screen and player transform.
 
 Choose the canvas to match the character's on-screen rectangle. Rendering a
 full 800×600 target is fine; a tight character-sized target is cheaper and the
-host places it with its layer transform. `ViewTransform::fit(&plan, margin)` is
-only for previews.
+host places it with its layer transform. `ViewTransform::fit_bounds` is only
+for previews.
 
 ## Compositor handoff
 
@@ -145,27 +161,31 @@ The VM emits `Domain::Emote` with named arguments. The host adapter should map:
 
 | Input | Runtime call |
 |---|---|
-| numeric `BUST`/`HAIR`/`PARTS`/... | `set_variable_timed(name, value, time * 0.06, easing)?` |
-| string timeline/motion name | `play_timeline(name, mode)` |
-| visible/flag | `runtime.show()/hide()` or the SDK visibility slot |
-| unknown name | record, do not guess |
-| `EMOTEINFO` | query through the runtime; unknown fields stay explicit |
+| numeric `BUST`/`HAIR`/`PARTS`/`SMOOTH`/... | `EmotePlayer::apply_yuris_emote(&state, time_ms)`; each name is passed through as a PSB variable when the model exposes it |
+| string timeline/motion name | the same call plays a string value that exactly matches a timeline label |
+| visible/flag | `show()/hide()` |
+| unknown name | recorded on `YurisEmote` and reported as skipped, never guessed |
+| `EMOTEINFO` | `query_info` for the evidenced numeric fields; other fields stay explicit errors |
 
-`EMOTE`'s `TIME` is milliseconds. The official handler converts it with
-`× 0.06` (`60/1000`) before calling the player, so `time * 0.06` is already in
-the runtime's native 1/60-second tick unit. Do not multiply by 60 again.
+`EMOTE`'s `TIME` is milliseconds. `apply_yuris_emote` applies the official
+`× 0.06` (`60/1000`) conversion, so it expects milliseconds and produces
+native 1/60-second ticks. Do not multiply by 60 again.
+
+Parameters are passed through **by name**. The ERIS corpus shows
+`BUST`/`HAIR`/`PARTS` (128) and `SMOOTH` (1); those are PSB variable labels,
+not the official `SetHairScale`/`SetBustScale` multipliers, so the adapter does
+not reinterpret them. A model that lacks a label yields a skipped entry.
 
 ## Threading and stack
 
-`eluna` scene evaluation is recursive. Run the runtime and `plan()` on a
-thread with at least 32 MiB of stack; the GPU encode path itself is shallow.
-The CPU rasterizer additionally uses a worker per band; set
-`soft::set_thread_count(n)` if the host needs a fixed budget (`0` = auto).
-The GPU path does not use those workers.
+Serica's `PsbModel`, `EmoteSurfaceProducer` and player state are owner-thread
+affine. Create, advance and render a player on one thread; `EmotePlayer` is
+`!Send` to enforce that at compile time. The CPU compositor is shallow enough
+that the old recursive-scene stack requirement no longer applies, but keep the
+host's normal render-thread stack.
 
 ## Licensing
 
-`yu-emote` is MIT OR Apache-2.0; the vendored `eluna` runtime is MPL-2.0.
-Linking it into the GPL-3.0-or-later kernel is compatible, but the kernel's
-"all newly written" statement must be amended to the existing E-mote subsystem
-exception. The vendored source and license are in `vendor/eluna/`.
+The combined work is **GPL-3.0-or-later** because it statically links the
+vendored Serica core. The previous `eluna`/MPL-2.0 note is obsolete; see
+`NOTICE`, `LICENSE-GPL-3.0` and `vendor/serica/PROVENANCE.md`.

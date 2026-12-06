@@ -1,66 +1,58 @@
-//! Official-shaped device/player facade for YU-RIS host integration.
+//! Kernel-facing player facade over [`crate::serica::SericaEmote`].
 //!
-//! The official E-mote SDK (`emotedriver.dll`, reached through `YSEmote.dll`
-//! ordinals in YU-RIS) exposes two interfaces:
+//! The GPU path executes Serica's `GpuFramePlan` natively on the host's
+//! `wgpu::Device` (normal composite, alpha masks, tint, gain and grayscale).
+//! Plans using a blend mode or spatial pass the native renderer does not yet
+//! cover fall back to the Serica CPU compositor and its upload path.
 //!
-//! - `IEmoteDevice`: creates players and owns device-wide render options;
-//! - `IEmotePlayer`: one character's state, variables, timelines and `Render`.
-//!
-//! This module keeps that vocabulary over the vendored `eluna` runtime and the
-//! wgpu renderer, so the kernel can drive a character without adopting PSB,
-//! mesh or timeline internals. Method names follow the official header
-//! (`Show`, `SetCoord`, `SetVariable`, `PlayTimeline`, `Progress`, ...) in
-//! Rust snake_case.
-//!
-//! Deliberate differences from the D3D9 SDK:
-//!
-//! - [`EmotePlayer::render`] returns a [`GpuFrame`] over the host's
-//!   `wgpu::Device`; the host composites the `TextureView`. It does not draw
-//!   into an implicit D3D9 render target.
-//! - COM refcounting, `Clone`/`AssignState`, stencil mask mode, shader-model
-//!   selection, mipmaps, alpha-op selection, pixelate division and feedback
-//!   history are outside this facade. [`official_api_support`] is the
-//!   authoritative support ledger.
-//! - Index-based variable/timeline enumeration is deterministic but sorted by
-//!   label (the runtime stores labels in ordered maps), not authored order.
-//!
-//! See `docs/official-api.md` for the full official-to-`yu-emote` mapping.
+//! These types intentionally mirror the official `IEmoteDevice`/`IEmotePlayer`
+//! vocabulary used by the YU-RIS kernel.
 
 use std::collections::BTreeMap;
-use std::path::Path;
-
-pub use eluna::EmoteMaskMode;
-use eluna::EmotePlayerControl;
-use eluna::api::{TimelinePlayMode, transform_order_mask};
-use serde::Serialize;
 
 use crate::error::EmoteError;
-use crate::gpu::{GpuFrame, GpuRenderer};
-use crate::plan::RenderPlan;
-use crate::runtime::Emote;
-use crate::soft::{self, RenderImage, SoftStats, ViewTransform};
+use crate::gpu::{GpuFrame, GpuStats, TARGET_FORMAT};
+use crate::gpu_native::{NativeError, NativeRenderer};
+use crate::runtime::{Emote, TimelinePlayMode};
+use crate::serica::SericaEmote;
+use crate::soft::{RenderImage, SoftStats, ViewTransform};
 use crate::texture::DecodedTexture;
-use crate::yuris::Capability;
+use crate::yuris::{Capability, YurisEmote};
 
-/// Version returned by `YSEmote.dll` ordinal 1 in SDK 0.495.
+/// Version reported by `YSEmote.dll` ordinal 1 in SDK 0.495.
 pub const OFFICIAL_INTERFACE_VERSION: u32 = 1000;
 
-/// One 1/60-second tick, the unit used by official `Progress`/`SetVariable`.
-pub use eluna::EMOTE_TICKS_PER_SECOND;
+/// One native 1/60 s tick.
+pub const EMOTE_TICKS_PER_SECOND: f32 = 60.0;
 
-/// Device-wide render options mirrored from `IEmoteDevice`.
+/// Upper bound applied by [`EmotePlayer::update_milliseconds_capped`].
+pub const EMOTE_UPDATE_MS_CAP: f32 = 100.0;
+
+/// Official mask mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmoteMaskMode {
+    /// Stencil-reference masks (D3D9 path).
+    Stencil,
+    /// Alpha coverage masks.
+    Alpha,
+}
+
+impl EmoteMaskMode {
+    /// Default mode.
+    pub const DEFAULT: Self = Self::Alpha;
+}
+
+/// Device-wide options mirrored from `IEmoteDevice`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EmoteDeviceOptions {
     /// Screen rectangle used as the default player canvas (`SetScreenRect`).
     pub screen: [u32; 2],
-    /// Official mask mode. The wgpu path implements alpha coverage; stencil is
-    /// rejected instead of silently substituted.
+    /// Official mask mode. The Serica path evaluates masks internally; the
+    /// facade rejects stencil selection instead of silently substituting.
     pub mask_mode: EmoteMaskMode,
-    /// Official `SetMaskRegionClipping`. Stored for diagnostics; alpha masks
-    /// are already clipped to their coverage region.
+    /// Official `SetMaskRegionClipping`.
     pub mask_region_clipping: bool,
-    /// Official `SetProtectTranslucentTextureColor`. Stored for diagnostics;
-    /// not yet consumed by the renderer.
+    /// Official `SetProtectTranslucentTextureColor`.
     pub protect_translucent_texture_color: bool,
 }
 
@@ -75,34 +67,27 @@ impl Default for EmoteDeviceOptions {
     }
 }
 
-/// Shader-model value reported by the wgpu backend.
-///
-/// The official enum only has no-shader / SM2 / SM3. `Wgpu` is an explicit
-/// `yu-emote` extension so callers never mistake the wgpu pipeline for D3D9
-/// shader model 3.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// Shader model reported by the facade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum ShaderModel {
     /// No shader path.
     NoShader,
-    /// D3D9 shader model 2 (not available in this backend).
+    /// D3D9 shader model 2 (unavailable).
     Model2,
-    /// D3D9 shader model 3 (not available in this backend).
+    /// D3D9 shader model 3 (unavailable).
     Model3,
-    /// Native wgpu pipeline.
+    /// Host wgpu upload path.
     Wgpu,
 }
 
-/// Per-player render/placement options.
+/// Per-player options.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EmotePlayerOptions {
-    /// Render-target size in pixels.
+    /// Render-target size.
     pub canvas: [u32; 2],
-    /// Optional outer camera transform (host layer placement). It is applied
-    /// **after** the official player transform, so it is a screen-space
-    /// placement, not a model-space fit. When `None`, the initial model bounds
-    /// are fitted into the canvas and kept fixed.
+    /// Optional outer camera transform.
     pub view: Option<ViewTransform>,
-    /// Margin in pixels for the automatic fixed camera.
+    /// Automatic fit margin; unused when `view` is set.
     pub margin: f32,
 }
 
@@ -116,7 +101,20 @@ impl Default for EmotePlayerOptions {
     }
 }
 
-/// Official-shaped E-mote device: creates players on the host's wgpu device.
+/// Result of handing one recorded `EMOTE` state to a player.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct YurisEmoteApplication {
+    /// Numeric parameters accepted as PSB variables.
+    pub applied_variables: Vec<String>,
+    /// Numeric parameters the model does not expose; left untouched.
+    pub skipped_variables: Vec<String>,
+    /// String parameters matched a timeline and were played (in order).
+    pub played_timelines: Vec<String>,
+    /// String parameters that matched no timeline; left untouched.
+    pub skipped_strings: Vec<String>,
+}
+
+/// Official-shaped device facade over Serica and the host device.
 pub struct EmoteDevice {
     #[cfg(not(target_arch = "wasm32"))]
     _instance: Option<wgpu::Instance>,
@@ -128,11 +126,7 @@ pub struct EmoteDevice {
 }
 
 impl EmoteDevice {
-    /// Build a device facade over an existing wgpu device/queue (the kernel
-    /// path; the device is shared, not re-created).
-    ///
-    /// `EmoteDeviceOptions::mask_mode` must be [`EmoteMaskMode::Alpha`];
-    /// requesting stencil is an explicit error.
+    /// Create a device over a host-owned `wgpu::Device`/`Queue`.
     pub fn new(
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -154,7 +148,7 @@ impl EmoteDevice {
         })
     }
 
-    /// Create a standalone device for CLI/tests.
+    /// Create a headless device for CLI/tests.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn headless(options: EmoteDeviceOptions) -> Result<(Self, wgpu::AdapterInfo), EmoteError> {
         let (instance, device, queue, info) = crate::gpu::headless_context()?;
@@ -163,7 +157,7 @@ impl EmoteDevice {
         Ok((facade, info))
     }
 
-    /// Official device option snapshot.
+    /// Device option snapshot.
     pub const fn options(&self) -> EmoteDeviceOptions {
         self.options
     }
@@ -184,19 +178,14 @@ impl EmoteDevice {
     }
 
     /// `IEmoteDevice::SetMaskMode`.
-    ///
-    /// Stencil mode is not implemented by the wgpu backend; passing it is an
-    /// explicit error rather than a silent alpha substitution.
     pub fn set_mask_mode(&mut self, mode: EmoteMaskMode) -> Result<(), EmoteError> {
-        match mode {
-            EmoteMaskMode::Alpha => {
-                self.options.mask_mode = mode;
-                Ok(())
-            }
-            EmoteMaskMode::Stencil => Err(EmoteError::UnsupportedFeature(
+        if mode == EmoteMaskMode::Stencil {
+            return Err(EmoteError::UnsupportedFeature(
                 "IEmoteDevice::SetMaskMode(stencil)",
-            )),
+            ));
         }
+        self.options.mask_mode = mode;
+        Ok(())
     }
 
     /// `IEmoteDevice::SetMaskRegionClipping`.
@@ -230,11 +219,6 @@ impl EmoteDevice {
     }
 
     /// `IEmoteDevice::SetShaderModel`.
-    ///
-    /// The wgpu backend cannot select a D3D9 shader model; only [`Wgpu`] is
-    /// accepted.
-    ///
-    /// [`Wgpu`]: ShaderModel::Wgpu
     pub fn set_shader_model(&mut self, model: ShaderModel) -> Result<(), EmoteError> {
         if model == ShaderModel::Wgpu {
             self.shader_model = model;
@@ -257,13 +241,12 @@ impl EmoteDevice {
         }
     }
 
-    /// `IEmoteDevice::GetMipMapEnabled`; the wgpu path never generates mipmaps.
+    /// `IEmoteDevice::GetMipMapEnabled`.
     pub const fn mip_map_enabled(&self) -> bool {
         false
     }
 
-    /// Maximum texture dimensions. Stored for diagnostics; wgpu limits still
-    /// apply at upload time.
+    /// Maximum texture dimensions.
     pub const fn max_texture_size(&self) -> [u32; 2] {
         self.max_texture_size
     }
@@ -280,11 +263,20 @@ impl EmoteDevice {
         key: Option<u32>,
         motion: Option<&str>,
     ) -> Result<EmotePlayer, EmoteError> {
-        let emote = Emote::from_bytes(bytes, key, motion)?;
-        self.create_player_from_emote(emote)
+        EmotePlayer::from_bytes_with_renderer(
+            bytes,
+            key,
+            motion,
+            EmotePlayerOptions {
+                canvas: self.options.screen,
+                ..EmotePlayerOptions::default()
+            },
+            self.device.clone(),
+            self.queue.clone(),
+        )
     }
 
-    /// Create a player from an already-loaded [`Emote`].
+    /// Create a player from an already-loaded runtime.
     pub fn create_player_from_emote(&self, emote: Emote) -> Result<EmotePlayer, EmoteError> {
         self.create_player_from_emote_with_options(
             emote,
@@ -295,8 +287,7 @@ impl EmoteDevice {
         )
     }
 
-    /// Create a player from an [`Emote`] with explicit player options
-    /// (canvas, outer view, camera margin).
+    /// Create a player with explicit options.
     pub fn create_player_from_emote_with_options(
         &self,
         emote: Emote,
@@ -305,568 +296,900 @@ impl EmoteDevice {
         EmotePlayer::with_renderer(self.device.clone(), self.queue.clone(), emote, options)
     }
 
-    /// The shared wgpu device.
+    /// Host device.
     pub fn device(&self) -> &wgpu::Device {
         &self.device
     }
 
-    /// The shared wgpu queue.
+    /// Host queue.
     pub fn queue(&self) -> &wgpu::Queue {
         &self.queue
     }
 
-    /// Capability reported to `SYSTEMINFO[EMOTE]`.
+    /// Capability reported to YU-RIS.
     pub const fn capability(&self) -> Capability {
         Capability::Ready
     }
 }
 
-/// Official-shaped E-mote player.
-///
-/// State and timeline methods are evaluated by the vendored `eluna` runtime.
-/// The player also owns decoded textures and, when built through
-/// [`EmoteDevice`] or [`EmotePlayer::with_renderer`], a wgpu renderer.
+fn check_motion(emote: &SericaEmote, motion: Option<&str>) -> Result<(), EmoteError> {
+    if let Some(name) = motion {
+        if name != emote.base_motion() {
+            return Err(EmoteError::UnsupportedFeature(
+                "only the model's base motion is available",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Support classification for an official SDK method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum OfficialSupport {
+    /// Implemented and exercised by the Serica backend.
+    Supported,
+    /// State/validation only, without a distinct renderer effect.
+    StateOnly,
+    /// Explicitly rejected.
+    Unsupported,
+    /// Not meaningful for this host shape.
+    NotApplicable,
+}
+
+/// Public support ledger for the official-shaped facade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct OfficialApiSupport {
+    /// `YSEmote.dll` ordinal 1 version.
+    pub version: u32,
+    /// Methods implemented end-to-end.
+    pub supported: &'static [&'static str],
+    /// Methods accepted as state only.
+    pub state_only: &'static [&'static str],
+    /// Explicitly unsupported methods.
+    pub unsupported: &'static [&'static str],
+    /// Methods with no analogue in this host.
+    pub not_applicable: &'static [&'static str],
+}
+
+static SUPPORTED: &[&str] = &[
+    "Show",
+    "Hide",
+    "IsHidden",
+    "SetMeshDivisionRatio",
+    "GetMeshDivisionRatio",
+    "SetQueuing",
+    "GetQueuing",
+    "SetHairScale",
+    "GetHairScale",
+    "SetPartsScale",
+    "GetPartsScale",
+    "SetBustScale",
+    "GetBustScale",
+    "SetCoord",
+    "GetCoord",
+    "SetScale",
+    "GetScale",
+    "SetRot",
+    "GetRot",
+    "SetColor",
+    "GetColor",
+    "SetGrayscale",
+    "GetGrayscale",
+    "SetVariable",
+    "GetVariable",
+    "SetVariableDiff",
+    "GetVariableDiff",
+    "CountVariables",
+    "GetVariableLabelAt",
+    "CountVariableFrameAt",
+    "GetVariableFrameLabelAt",
+    "GetVariableFrameValueAt",
+    "CountMainTimelines",
+    "GetMainTimelineLabelAt",
+    "CountDiffTimelines",
+    "GetDiffTimelineLabelAt",
+    "CountPlayingTimelines",
+    "GetPlayingTimelineLabelAt",
+    "GetPlayingTimelineFlagsAt",
+    "IsLoopTimeline",
+    "GetTimelineTotalFrameCount",
+    "PlayTimeline",
+    "StopTimeline",
+    "IsTimelinePlaying",
+    "SetTimelineBlendRatio",
+    "GetTimelineBlendRatio",
+    "FadeInTimeline",
+    "FadeOutTimeline",
+    "Progress",
+    "Skip",
+    "Pass",
+    "Step",
+    "IsAnimating",
+    "IsModified",
+    "InitCore",
+    "SetOuterForce",
+    "GetOuterForce",
+    "StartWind",
+    "StopWind",
+    "SetOuterRot",
+    "GetOuterRot",
+    "SetBlinkEnabled",
+    "GetBlinkEnabled",
+    "SetAsOriginalScale",
+    "IsAsOriginalScale",
+    "SetStereovisionEnabled",
+    "GetStereovisionEnabled",
+    "SetStereovisionVolume",
+    "GetStereovisionVolume",
+    "SetStereovisionParallaxRatio",
+    "GetStereovisionParallaxRatio",
+    "SetStereovisionRenderScreen",
+    "GetStereovisionRenderScreen",
+    "IsCharaProfileAvailable",
+    "GetCharaHeight",
+    "CountCharaProfiles",
+    "GetCharaProfileLabelAt",
+    "GetCharaProfile",
+    "GetSuitableClearColor",
+];
+
+static STATE_ONLY: &[&str] = &[
+    "SetSmoothing",
+    "GetSmoothing",
+    "SetMaskMode",
+    "SetMaskRegionClipping",
+    "SetProtectTranslucentTextureColor",
+    "SetShaderModel",
+    "SetMipMapEnabled",
+    "SetMaxTextureSize",
+];
+
+static UNSUPPORTED: &[&str] = &["RenderToD3D9", "NativeSaveState"];
+
+static NOT_APPLICABLE: &[&str] = &["AddRef", "Release", "Clone", "AssignState"];
+
+/// Support ledger for the official-shaped facade.
+pub static OFFICIAL_API_SUPPORT: std::sync::LazyLock<OfficialApiSupport> =
+    std::sync::LazyLock::new(official_api_support);
+
+/// Support ledger for the official-shaped facade.
+pub fn official_api_support() -> OfficialApiSupport {
+    OfficialApiSupport {
+        version: OFFICIAL_INTERFACE_VERSION,
+        supported: SUPPORTED,
+        state_only: STATE_ONLY,
+        unsupported: UNSUPPORTED,
+        not_applicable: NOT_APPLICABLE,
+    }
+}
+
+struct Target {
+    texture: wgpu::Texture,
+    width: u32,
+    height: u32,
+}
+
+/// Kernel-facing player over Serica.
 pub struct EmotePlayer {
-    emote: Emote,
-    renderer: Option<GpuRenderer>,
-    textures: BTreeMap<u32, DecodedTexture>,
+    emote: SericaEmote,
+    device: Option<wgpu::Device>,
+    queue: Option<wgpu::Queue>,
+    native: Option<NativeRenderer>,
+    target: Option<Target>,
     canvas: [u32; 2],
+    view: Option<ViewTransform>,
+    #[allow(dead_code)]
     margin: f32,
-    outer_view: Option<ViewTransform>,
-    model_center: [f32; 2],
-    auto_view: ViewTransform,
-    coord_tween: Option<Tween2>,
-    scale_tween: Option<Tween>,
-    rot_tween: Option<Tween>,
-    variable_labels: Vec<String>,
-    main_timelines: Vec<String>,
-    diff_timelines: Vec<String>,
-    chara_profiles: Vec<String>,
-    /// Facade-owned dirty bit for changes the runtime does not flag
-    /// (visibility, canvas, host view).
     dirty: bool,
 }
 
 impl EmotePlayer {
-    /// Build a CPU-only player (planning, CPU raster, state APIs).
-    pub fn new(emote: Emote, options: EmotePlayerOptions) -> Result<Self, EmoteError> {
-        Self::build(emote, options, None)
-    }
-
-    /// Build a player on an existing wgpu device/queue.
-    pub fn with_renderer(
-        device: wgpu::Device,
-        queue: wgpu::Queue,
-        emote: Emote,
-        options: EmotePlayerOptions,
-    ) -> Result<Self, EmoteError> {
-        let renderer = GpuRenderer::new(device, queue);
-        Self::build(emote, options, Some(renderer))
-    }
-
-    /// Load PSB bytes into a CPU-only player.
+    /// Load a CPU-only player from PSB bytes.
     pub fn from_bytes(
         bytes: &[u8],
         key: Option<u32>,
         motion: Option<&str>,
         options: EmotePlayerOptions,
     ) -> Result<Self, EmoteError> {
-        Self::new(Emote::from_bytes(bytes, key, motion)?, options)
+        let emote = SericaEmote::from_bytes(bytes, key)?;
+        check_motion(&emote, motion)?;
+        Self::new(emote, options)
     }
 
-    /// Load a PSB file into a CPU-only player.
+    /// Load a CPU-only player from a file.
     pub fn load(
-        path: impl AsRef<Path>,
+        path: impl AsRef<std::path::Path>,
         key: Option<u32>,
         motion: Option<&str>,
         options: EmotePlayerOptions,
     ) -> Result<Self, EmoteError> {
-        Self::new(Emote::load(path, key, motion)?, options)
+        Self::from_bytes(&std::fs::read(path)?, key, motion, options)
+    }
+
+    /// Load a player that uploads frames to a host device.
+    pub fn from_bytes_with_renderer(
+        bytes: &[u8],
+        key: Option<u32>,
+        motion: Option<&str>,
+        options: EmotePlayerOptions,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    ) -> Result<Self, EmoteError> {
+        let emote = SericaEmote::from_bytes(bytes, key)?;
+        check_motion(&emote, motion)?;
+        Self::with_renderer(device, queue, emote, options)
+    }
+
+    /// CPU-only player.
+    pub fn new(emote: SericaEmote, options: EmotePlayerOptions) -> Result<Self, EmoteError> {
+        Self::build(emote, options, None, None)
+    }
+
+    /// Player that uploads to a host device.
+    pub fn with_renderer(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        emote: SericaEmote,
+        options: EmotePlayerOptions,
+    ) -> Result<Self, EmoteError> {
+        Self::build(emote, options, Some(device), Some(queue))
     }
 
     fn build(
-        emote: Emote,
+        mut emote: SericaEmote,
         options: EmotePlayerOptions,
-        renderer: Option<GpuRenderer>,
+        device: Option<wgpu::Device>,
+        queue: Option<wgpu::Queue>,
     ) -> Result<Self, EmoteError> {
-        let textures = emote.textures()?;
         let canvas = [options.canvas[0].max(1), options.canvas[1].max(1)];
-        let probe = emote.plan(canvas);
-        let model_center = probe
-            .bounds()
-            .map(|(min, max)| [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5])
-            .unwrap_or([0.0, 0.0]);
-        let auto_view = ViewTransform::fit_camera(&probe, options.margin);
-        let runtime = &emote.runtime;
-        let variable_labels = runtime
-            .variable_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let main_timelines = runtime
-            .main_timeline_labels()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let diff_timelines = runtime
-            .diff_timeline_labels()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let chara_profiles = runtime.chara_profile_labels();
+        emote.set_canvas(canvas);
+        emote.show();
+        let native = match (&device, &queue) {
+            (Some(device), Some(queue)) => Some(NativeRenderer::new(device.clone(), queue.clone())),
+            _ => None,
+        };
         let mut player = Self {
             emote,
-            renderer,
-            textures,
+            device,
+            queue,
+            native,
+            target: None,
             canvas,
-            margin: options.margin,
-            outer_view: options.view,
-            model_center,
-            auto_view,
-            coord_tween: None,
-            scale_tween: None,
-            rot_tween: None,
-            variable_labels,
-            main_timelines,
-            diff_timelines,
-            chara_profiles,
+            view: options.view,
+            margin: options.margin.max(0.0),
             dirty: true,
         };
-        if let Some(renderer) = player.renderer.as_mut() {
-            renderer.upload_textures(&player.textures)?;
-        }
+        player.apply_view();
         Ok(player)
     }
 
-    /// The underlying [`Emote`] wrapper.
-    pub fn emote(&self) -> &Emote {
+    fn apply_view(&mut self) {
+        let Some(view) = self.view else {
+            return;
+        };
+        // ViewTransform maps model -> output as `p * scale + offset`.
+        // Serica maps model -> output as `canvas/2 + coord + model * scale`
+        // with an optional rotation. Convert the translation.
+        let center = [self.canvas[0] as f32 * 0.5, self.canvas[1] as f32 * 0.5];
+        let origin = self.emote.origin();
+        self.emote.player_mut().set_scale(view.scale, 0.0, 0.0);
+        self.emote.player_mut().set_rot(view.rotation, 0.0, 0.0);
+        self.emote.player_mut().set_coord(
+            view.offset[0] + origin[0] - center[0],
+            view.offset[1] + origin[1] - center[1],
+            0.0,
+            0.0,
+        );
+    }
+
+    /// Underlying Serica runtime.
+    pub fn emote(&self) -> &SericaEmote {
         &self.emote
     }
 
-    /// Mutable access for advanced callers (motion switching, selectors,
-    /// ground-correction hook, ...).
-    pub fn emote_mut(&mut self) -> &mut Emote {
+    /// Mutable Serica runtime access.
+    pub fn emote_mut(&mut self) -> &mut SericaEmote {
         &mut self.emote
     }
 
-    /// Decoded texture pages.
-    pub fn textures(&self) -> &BTreeMap<u32, DecodedTexture> {
-        &self.textures
+    /// Current canvas.
+    pub fn canvas(&self) -> [u32; 2] {
+        self.canvas
     }
 
-    /// Release the CPU-decoded texture pages after they were uploaded to the
-    /// GPU.
-    ///
-    /// This saves the CPU copy (roughly `page_w * page_h * 4` bytes per page).
-    /// [`Self::render`] keeps working through
-    /// [`GpuRenderer::render_uploaded`]; [`Self::render_cpu`] then returns
-    /// `UnsupportedFeature`.
-    pub fn release_decoded_textures(&mut self) {
-        self.textures.clear();
+    /// Set the canvas (`IEmotePlayer`/host rect).
+    pub fn set_canvas(&mut self, width: u32, height: u32) {
+        self.canvas = [width.max(1), height.max(1)];
+        self.emote.set_canvas(self.canvas);
+        self.apply_view();
+        self.dirty = true;
     }
 
-    /// Capability of this player instance.
-    ///
-    /// A player built with [`EmotePlayer::new`] can evaluate and CPU-render but
-    /// reports [`Capability::DataOnly`]; the device-created/wgpu path reports
-    /// [`Capability::Ready`].
-    pub const fn capability(&self) -> Capability {
-        if self.renderer.is_some() {
+    /// Set the canvas from an array.
+    pub fn set_canvas_array(&mut self, canvas: [u32; 2]) {
+        self.set_canvas(canvas[0], canvas[1]);
+    }
+
+    /// Explicit outer view.
+    pub fn view(&self) -> Option<ViewTransform> {
+        self.view
+    }
+
+    /// Set an explicit outer view.
+    pub fn set_view(&mut self, view: Option<ViewTransform>) {
+        self.view = view;
+        self.apply_view();
+        self.dirty = true;
+    }
+
+    /// Current view or identity.
+    pub fn effective_view(&self) -> ViewTransform {
+        self.view.unwrap_or_else(ViewTransform::identity)
+    }
+
+    /// Show the character.
+    pub fn show(&mut self) {
+        self.emote.show();
+        self.dirty = true;
+    }
+
+    /// Hide the character.
+    pub fn hide(&mut self) {
+        self.emote.hide();
+        self.dirty = true;
+    }
+
+    /// Whether hidden.
+    pub fn is_hidden(&self) -> bool {
+        self.emote.is_hidden()
+    }
+
+    /// Capability for YU-RIS.
+    pub fn capability(&self) -> Capability {
+        if self.device.is_some() {
             Capability::Ready
         } else {
             Capability::DataOnly
         }
     }
 
-    /// Whether this player owns a wgpu renderer.
-    pub const fn has_renderer(&self) -> bool {
-        self.renderer.is_some()
+    /// Whether a GPU upload target exists.
+    pub fn has_renderer(&self) -> bool {
+        self.device.is_some()
     }
 
-    /// Render-target size.
-    pub const fn canvas(&self) -> [u32; 2] {
-        self.canvas
+    /// Variable count.
+    pub fn variable_count(&self) -> usize {
+        self.emote.player().variable_count() as usize
     }
 
-    /// Change the render-target size and recompute the fixed camera.
-    pub fn set_canvas(&mut self, width: u32, height: u32) {
-        self.canvas = [width.max(1), height.max(1)];
+    /// Variable label.
+    pub fn variable_label_at(&self, index: usize) -> Option<String> {
+        self.emote.player().variable_label_at(index as u32)
+    }
+
+    /// Whether the model exposes a variable with this exact label.
+    pub fn has_variable(&self, name: &str) -> bool {
+        (0..self.variable_count())
+            .any(|index| self.variable_label_at(index).as_deref() == Some(name))
+    }
+
+    /// Current variable value, if the model exposes the name.
+    pub fn get_variable(&self, name: &str) -> Option<f32> {
+        self.has_variable(name)
+            .then(|| self.emote.player().get_variable(name))
+    }
+
+    /// Set a variable immediately.
+    pub fn set_variable(&mut self, name: &str, value: f32) -> Result<(), EmoteError> {
+        self.emote
+            .player_mut()
+            .set_variable(name, value, 0.0, 0.0)?;
         self.dirty = true;
-        let plan = self.emote.plan(self.canvas);
-        self.model_center = plan
-            .bounds()
-            .map(|(min, max)| [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5])
-            .unwrap_or([0.0, 0.0]);
-        self.auto_view = ViewTransform::fit_camera(&plan, self.margin);
-    }
-
-    /// Optional outer camera view (host layer placement).
-    pub const fn view(&self) -> Option<ViewTransform> {
-        self.outer_view
-    }
-
-    /// Set or clear the outer camera view.
-    ///
-    /// The view is composed after the official player transform (scale,
-    /// rotation, coord). It is a screen-space placement, not a second
-    /// model-space fit; leave it `None` to use the fixed fit camera.
-    pub fn set_view(&mut self, view: Option<ViewTransform>) {
-        self.outer_view = view;
-        self.dirty = true;
-    }
-
-    // ---------------------------------------------------------------------
-    // Visibility and device-like state
-    // ---------------------------------------------------------------------
-
-    /// `IEmotePlayer::Show`.
-    pub fn show(&mut self) {
-        self.emote.runtime.show();
-        self.dirty = true;
-    }
-
-    /// `IEmotePlayer::Hide`.
-    pub fn hide(&mut self) {
-        self.emote.runtime.hide();
-        self.dirty = true;
-    }
-
-    /// `IEmotePlayer::IsHidden`.
-    pub fn is_hidden(&self) -> bool {
-        !self.emote.runtime.inner_player().is_shown()
-    }
-
-    /// `IEmotePlayer::SetSmoothing`.
-    ///
-    /// State only: the runtime stores the flag, but neither the scene builder
-    /// nor either renderer consumes it yet (official smoothing semantics are
-    /// not recovered).
-    pub fn set_smoothing(&mut self, state: bool) {
-        self.emote.runtime.set_smoothing(state);
-    }
-
-    /// `IEmotePlayer::GetSmoothing`.
-    pub fn smoothing(&self) -> bool {
-        self.emote.runtime.smoothing()
-    }
-
-    /// `IEmotePlayer::SetMeshDivisionRatio`.
-    ///
-    /// State only: mesh tessellation currently comes from the authored
-    /// `meshDivision`/plan data; the player ratio is stored but not applied.
-    pub fn set_mesh_division_ratio(&mut self, ratio: f32) {
-        self.emote.runtime.set_mesh_division_ratio(ratio);
-    }
-
-    /// `IEmotePlayer::GetMeshDivisionRatio`.
-    pub fn mesh_division_ratio(&self) -> f32 {
-        self.emote.runtime.mesh_division_ratio()
-    }
-
-    /// `IEmotePlayer::SetQueuing`.
-    pub fn set_queuing(&mut self, state: bool) {
-        self.emote.runtime.set_queuing(state);
-    }
-
-    /// `IEmotePlayer::GetQueuing`.
-    pub fn queuing(&self) -> bool {
-        self.emote.runtime.queuing()
-    }
-
-    /// `IEmotePlayer::SetHairScale`.
-    pub fn set_hair_scale(&mut self, scale: f32) -> Result<(), EmoteError> {
-        self.emote.runtime.set_hair_scale(scale)?;
         Ok(())
     }
 
-    /// `IEmotePlayer::GetHairScale`.
-    pub fn hair_scale(&self) -> f32 {
-        self.emote.runtime.inner_player().hair_scale()
-    }
-
-    /// `IEmotePlayer::SetPartsScale`.
-    pub fn set_parts_scale(&mut self, scale: f32) -> Result<(), EmoteError> {
-        self.emote.runtime.set_parts_scale(scale)?;
+    /// Set a variable with a timed transition.
+    pub fn set_variable_timed(
+        &mut self,
+        name: &str,
+        value: f32,
+        duration: f32,
+        easing: f32,
+    ) -> Result<(), EmoteError> {
+        self.emote
+            .player_mut()
+            .set_variable(name, value, duration, easing)?;
+        self.dirty = true;
         Ok(())
     }
 
-    /// `IEmotePlayer::GetPartsScale`.
-    pub fn parts_scale(&self) -> f32 {
-        self.emote.runtime.inner_player().parts_scale()
-    }
-
-    /// `IEmotePlayer::SetBustScale`.
-    pub fn set_bust_scale(&mut self, scale: f32) -> Result<(), EmoteError> {
-        self.emote.runtime.set_bust_scale(scale)?;
+    /// Apply a batch of immediate writes.
+    pub fn set_variables<'a, I>(&mut self, values: I) -> Result<(), EmoteError>
+    where
+        I: IntoIterator<Item = (&'a str, f32)>,
+    {
+        let mut batch = BTreeMap::new();
+        for (name, value) in values {
+            batch.insert(name.to_owned(), f64::from(value));
+        }
+        self.emote.set_variables(&batch)?;
+        self.dirty = true;
         Ok(())
     }
 
-    /// `IEmotePlayer::GetBustScale`.
-    pub fn bust_scale(&self) -> f32 {
-        self.emote.runtime.inner_player().bust_scale()
+    /// Apply one recorded YU-RIS `EMOTE` state.
+    ///
+    /// Numeric parameters are passed through by name as PSB variables; the
+    /// ERIS corpus uses `BUST`/`HAIR`/`PARTS`/`SMOOTH`, but any label the model
+    /// exposes is accepted. `time_ms` follows the official handler conversion
+    /// (`× 0.06`) and a zero time applies immediately. Parameters the model
+    /// does not expose are reported, not coerced into unrelated official
+    /// setters. String parameters that name a timeline are played; anything
+    /// else stays recorded on the adapter.
+    pub fn apply_yuris_emote(
+        &mut self,
+        state: &YurisEmote,
+        time_ms: f32,
+    ) -> Result<YurisEmoteApplication, EmoteError> {
+        let ticks = if time_ms.is_finite() {
+            (time_ms * 0.06).max(0.0)
+        } else {
+            0.0
+        };
+        let mut report = YurisEmoteApplication {
+            applied_variables: Vec::new(),
+            skipped_variables: Vec::new(),
+            played_timelines: Vec::new(),
+            skipped_strings: Vec::new(),
+        };
+        for (name, value) in state.variables() {
+            if self.has_variable(name) {
+                self.emote
+                    .player_mut()
+                    .set_variable(name, *value as f32, ticks, 0.0)?;
+                report.applied_variables.push(name.clone());
+            } else {
+                report.skipped_variables.push(name.clone());
+            }
+        }
+        if !report.applied_variables.is_empty() {
+            self.dirty = true;
+        }
+        let timelines = self.emote.timeline_names();
+        for (name, value) in state.strings() {
+            if timelines.iter().any(|timeline| timeline == value) {
+                self.play_timeline(value, 0)?;
+                report.played_timelines.push(value.clone());
+            } else {
+                report.skipped_strings.push(format!("{name}={value}"));
+            }
+        }
+        Ok(report)
     }
 
-    /// Current player coordinate (`GetCoord`).
+    /// Main timeline count.
+    pub fn main_timeline_count(&self) -> usize {
+        self.emote.player().main_timeline_count() as usize
+    }
+
+    /// Main timeline label.
+    pub fn main_timeline_label_at(&self, index: usize) -> Option<String> {
+        self.emote.player().main_timeline_label_at(index as u32)
+    }
+
+    /// Differential timeline count.
+    pub fn diff_timeline_count(&self) -> usize {
+        self.emote.player().diff_timeline_count() as usize
+    }
+
+    /// Differential timeline label.
+    pub fn diff_timeline_label_at(&self, index: usize) -> Option<String> {
+        self.emote.player().diff_timeline_label_at(index as u32)
+    }
+
+    /// Whether a timeline is playing.
+    pub fn is_timeline_playing(&self, label: &str) -> bool {
+        self.emote.is_timeline_playing(label)
+    }
+
+    /// Whether a timeline loops.
+    pub fn is_loop_timeline(&self, label: &str) -> bool {
+        self.emote.is_loop_timeline(label)
+    }
+
+    /// Total frames for a non-looping timeline.
+    pub fn timeline_total_frame_count(&self, label: &str) -> Option<f32> {
+        if self.emote.is_loop_timeline(label) {
+            return None;
+        }
+        let total = self.emote.player().timeline_total_frame_count(label);
+        (total > 0.0).then_some(total)
+    }
+
+    /// Play a timeline. Flags use the Serica bit set (0..7).
+    pub fn play_timeline(&mut self, label: &str, flags: u32) -> Result<(), EmoteError> {
+        self.play_timeline_mode(label, TimelinePlayMode::from_flags(flags))
+    }
+
+    /// Play with an explicit [`TimelinePlayMode`] (looping/flag control).
+    pub fn play_timeline_mode(
+        &mut self,
+        label: &str,
+        mode: TimelinePlayMode,
+    ) -> Result<(), EmoteError> {
+        if mode.flags & !7 != 0 {
+            return Err(EmoteError::UnsupportedFeature(
+                "IEmotePlayer::PlayTimeline flags",
+            ));
+        }
+        self.emote.play_timeline_mode(label, mode)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Play a timeline with an explicit looping mode.
+    pub fn play_timeline_looping(&mut self, label: &str, looping: bool) -> Result<(), EmoteError> {
+        self.emote.play_timeline(label, looping)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Stop a timeline, or all when empty.
+    pub fn stop_timeline(&mut self, label: &str) -> Result<(), EmoteError> {
+        self.emote.stop_timeline(label)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Advance native ticks.
+    pub fn progress(&mut self, frames: f32) -> Result<(), EmoteError> {
+        self.emote.advance_ticks(frames)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Advance by seconds.
+    pub fn update_seconds(&mut self, seconds: f32) -> Result<(), EmoteError> {
+        self.progress(seconds * EMOTE_TICKS_PER_SECOND)
+    }
+
+    /// Advance by milliseconds, capped the way the official JS player caps a
+    /// single update at 100 ms.
+    pub fn update_milliseconds_capped(&mut self, milliseconds: f32) -> Result<(), EmoteError> {
+        let capped = if milliseconds.is_finite() {
+            milliseconds.clamp(0.0, EMOTE_UPDATE_MS_CAP)
+        } else {
+            0.0
+        };
+        self.progress(capped * EMOTE_TICKS_PER_SECOND / 1000.0)
+    }
+
+    /// Whether any timeline is active.
+    pub fn is_animating(&self) -> bool {
+        self.emote.player().is_animating()
+    }
+
+    /// Whether the last frame was modified.
+    pub fn is_modified(&self) -> bool {
+        self.dirty || self.emote.player().is_modified()
+    }
+
+    /// Clear the modified flag.
+    pub fn clear_modified(&mut self) {
+        self.dirty = false;
+    }
+
+    /// Coordinate.
     pub fn get_coord(&self) -> [f32; 2] {
-        self.emote.runtime.inner_player().coord()
+        let (x, y) = self.emote.player().coord();
+        [x, y]
     }
 
-    /// `IEmotePlayer::SetCoord` with the default zero frame count.
+    /// Set coordinate immediately.
     pub fn set_coord(&mut self, x: f32, y: f32) {
-        self.coord_tween = None;
-        self.emote.runtime.set_coord(x, y);
+        self.emote.player_mut().set_coord(x, y, 0.0, 0.0);
+        self.dirty = true;
     }
 
-    /// `IEmotePlayer::SetCoord(x, y, frameCount, easing)`.
-    pub fn set_coord_timed(&mut self, x: f32, y: f32, frame_count: f32, easing: f32) {
-        let start = self.get_coord();
-        self.coord_tween = None;
-        if frame_count <= 0.0 || !frame_count.is_finite() {
-            self.set_coord(x, y);
-            return;
-        }
-        if x.is_finite() && y.is_finite() {
-            self.coord_tween = Some(Tween2::new(
-                start,
-                [x, y],
-                frame_count,
-                native_easing_exponent(easing),
-            ));
-            self.dirty = true;
-        }
+    /// Set a timed coordinate.
+    pub fn set_coord_timed(&mut self, x: f32, y: f32, duration: f32, easing: f32) {
+        self.emote.player_mut().set_coord(x, y, duration, easing);
+        self.dirty = true;
     }
 
-    /// Current player scale (`GetScale`).
+    /// Scale.
     pub fn get_scale(&self) -> f32 {
-        self.emote.runtime.inner_player().scale()
+        self.emote.player().scale()
     }
 
-    /// `IEmotePlayer::SetScale` with the default zero frame count.
+    /// Set scale.
     pub fn set_scale(&mut self, scale: f32) {
-        self.scale_tween = None;
-        self.emote.runtime.set_scale(scale);
+        self.emote.player_mut().set_scale(scale, 0.0, 0.0);
+        self.dirty = true;
     }
 
-    /// `IEmotePlayer::SetScale(scale, frameCount, easing)`.
-    pub fn set_scale_timed(&mut self, scale: f32, frame_count: f32, easing: f32) {
-        let start = self.get_scale();
-        self.scale_tween = None;
-        if frame_count <= 0.0 || !frame_count.is_finite() {
-            self.set_scale(scale);
-            return;
-        }
-        if scale.is_finite() && scale > 0.0 {
-            self.scale_tween = Some(Tween::new(
-                start,
-                scale,
-                frame_count,
-                native_easing_exponent(easing),
-            ));
-            self.dirty = true;
-        }
+    /// Set a timed scale.
+    pub fn set_scale_timed(&mut self, scale: f32, duration: f32, easing: f32) {
+        self.emote.player_mut().set_scale(scale, duration, easing);
+        self.dirty = true;
     }
 
-    /// Current player rotation in radians (`GetRot`).
+    /// Rotation in radians.
     pub fn get_rot(&self) -> f32 {
-        self.emote.runtime.inner_player().rot()
+        self.emote.player().rot()
     }
 
-    /// `IEmotePlayer::SetRot` with the default zero frame count.
-    pub fn set_rot(&mut self, rot: f32) {
-        self.rot_tween = None;
-        self.emote.runtime.set_rot(rot);
+    /// Set rotation.
+    pub fn set_rot(&mut self, radians: f32) {
+        self.emote.player_mut().set_rot(radians, 0.0, 0.0);
+        self.dirty = true;
     }
 
-    /// `IEmotePlayer::SetRot(rot, frameCount, easing)`.
-    pub fn set_rot_timed(&mut self, rot: f32, frame_count: f32, easing: f32) {
-        let start = self.get_rot();
-        self.rot_tween = None;
-        if frame_count <= 0.0 || !frame_count.is_finite() {
-            self.set_rot(rot);
-            return;
-        }
-        if rot.is_finite() {
-            self.rot_tween = Some(Tween::new(
-                start,
-                rot,
-                frame_count,
-                native_easing_exponent(easing),
-            ));
-            self.dirty = true;
-        }
+    /// Set a timed rotation.
+    pub fn set_rot_timed(&mut self, radians: f32, duration: f32, easing: f32) {
+        self.emote.player_mut().set_rot(radians, duration, easing);
+        self.dirty = true;
     }
 
-    /// Current transform-order mask (`IEmotePlayer::transform_order_mask_t`).
-    pub fn transform_order_mask(&self) -> u32 {
-        self.emote.runtime.inner_player().transform_order_mask()
+    /// Color.
+    pub fn get_color(&self) -> u32 {
+        self.emote.player().color()
     }
 
-    /// Set the transform-order mask. The position half is consumed by
-    /// [`Self::effective_view`]; the physics half is consumed by the runtime.
-    pub fn set_transform_order_mask(&mut self, mask: u32) -> Result<(), EmoteError> {
-        self.emote.runtime.set_transform_order_mask(mask)?;
-        Ok(())
-    }
-
-    /// `IEmotePlayer::SetColor`. Timed color transitions are not implemented;
-    /// pass a zero frame count.
+    /// `IEmotePlayer::SetColor`. A positive frame count starts a native
+    /// transition; zero applies immediately.
     pub fn set_color(
         &mut self,
         rgba: u32,
         frame_count: f32,
         easing: f32,
     ) -> Result<(), EmoteError> {
-        if frame_count > 0.0 {
-            return Err(EmoteError::UnsupportedFeature(
-                "IEmotePlayer::SetColor with a non-zero frame count",
-            ));
-        }
-        self.emote
-            .runtime
-            .inner_player_mut()
-            .set_color_rgba(rgba, 0.0, easing);
+        self.emote.player_mut().set_color(rgba, frame_count, easing);
+        self.dirty = true;
         Ok(())
     }
 
-    /// Current player color (`GetColor`).
-    pub fn get_color(&self) -> u32 {
-        self.emote.runtime.inner_player().color_rgba()
+    /// Grayscale.
+    pub fn get_grayscale(&self) -> f32 {
+        self.emote.player().grayscale()
     }
 
-    /// `IEmotePlayer::SetGrayscale`. Timed transitions are not implemented;
-    /// pass a zero frame count.
+    /// `IEmotePlayer::SetGrayscale`. A positive frame count starts a native
+    /// transition; zero applies immediately.
     pub fn set_grayscale(
         &mut self,
-        rate: f32,
-        frame_count: f32,
-        easing: f32,
-    ) -> Result<(), EmoteError> {
-        if frame_count > 0.0 {
-            return Err(EmoteError::UnsupportedFeature(
-                "IEmotePlayer::SetGrayscale with a non-zero frame count",
-            ));
-        }
-        self.emote
-            .runtime
-            .inner_player_mut()
-            .set_grayscale(rate, 0.0, easing);
-        Ok(())
-    }
-
-    /// Current grayscale rate (`GetGrayscale`).
-    pub fn get_grayscale(&self) -> f32 {
-        self.emote.runtime.inner_player().grayscale()
-    }
-
-    // ---------------------------------------------------------------------
-    // Variables
-    // ---------------------------------------------------------------------
-
-    /// `IEmotePlayer::CountVariables` (deterministic, label-sorted order).
-    pub fn variable_count(&self) -> usize {
-        self.variable_labels.len()
-    }
-
-    /// `IEmotePlayer::GetVariableLabelAt`.
-    pub fn variable_label_at(&self, index: usize) -> Option<&str> {
-        self.variable_labels.get(index).map(String::as_str)
-    }
-
-    /// `IEmotePlayer::CountVariableFrameAt`.
-    pub fn variable_frame_count_at(&self, index: usize) -> Option<usize> {
-        self.variable_label_at(index)
-            .map(|name| self.emote.runtime.variable_frame_count(name))
-    }
-
-    /// `IEmotePlayer::GetVariableFrameLabelAt`.
-    pub fn variable_frame_label_at(&self, index: usize, frame: usize) -> Option<&str> {
-        let name = self.variable_label_at(index)?;
-        self.emote.runtime.variable_frame_label_at(name, frame)
-    }
-
-    /// `IEmotePlayer::GetVariableFrameValueAt`.
-    pub fn variable_frame_value_at(&self, index: usize, frame: usize) -> Option<f32> {
-        let name = self.variable_label_at(index)?;
-        self.emote.runtime.variable_frame_value_at(name, frame)
-    }
-
-    /// `IEmotePlayer::SetVariable` with the default zero frame count.
-    pub fn set_variable(&mut self, name: &str, value: f32) -> Result<(), EmoteError> {
-        self.emote.runtime.set_variable_immediate(name, value)?;
-        Ok(())
-    }
-
-    /// Apply several zero-time variable writes with one scene rebuild.
-    ///
-    /// This is the batch form of `SetVariable(name, value, 0, 0)` and the
-    /// preferred path for one `EMOTE` call that carries BUST/HAIR/PARTS/...
-    /// together: [`Self::set_variable`] rebuilds the scene on every call.
-    pub fn set_variables<'a, I>(&mut self, values: I) -> Result<(), EmoteError>
-    where
-        I: IntoIterator<Item = (&'a str, f32)>,
-    {
-        let mut changed = false;
-        for (name, value) in values {
-            self.emote
-                .runtime
-                .inner_player_mut()
-                .set_variable_immediate(name, value);
-            changed = true;
-        }
-        if changed {
-            self.emote.runtime.rebuild_scene()?;
-        }
-        Ok(())
-    }
-
-    /// `IEmotePlayer::SetVariable(name, value, frameCount, easing)`.
-    ///
-    /// A zero frame count applies immediately; a positive one starts a native
-    /// scalar transition evaluated on subsequent [`Self::progress`] calls.
-    pub fn set_variable_timed(
-        &mut self,
-        name: &str,
         value: f32,
         frame_count: f32,
         easing: f32,
     ) -> Result<(), EmoteError> {
-        if frame_count <= 0.0 || !frame_count.is_finite() {
-            return self.set_variable(name, value);
-        }
         self.emote
-            .runtime
-            .set_variable_timed(name, value, frame_count, easing);
+            .player_mut()
+            .set_grayscale(value, frame_count, easing);
+        self.dirty = true;
         Ok(())
     }
 
-    /// Current evaluated variable value (`GetVariable`).
-    pub fn get_variable(&self, name: &str) -> Option<f32> {
-        self.emote.runtime.variable_value(name)
+    /// Mesh tessellation ratio.
+    pub fn set_mesh_division_ratio(&mut self, value: f32) {
+        self.emote.player_mut().set_mesh_division_ratio(value);
+        self.dirty = true;
     }
 
-    /// `IEmotePlayer::SetVariableDiff`.
+    /// Mesh tessellation ratio.
+    pub fn mesh_division_ratio(&self) -> f32 {
+        self.emote.player().mesh_division_ratio()
+    }
+
+    /// `IEmotePlayer::SetSmoothing`.
+    pub fn set_smoothing(&mut self, state: bool) {
+        self.emote.player_mut().set_smoothing(state);
+        self.dirty = true;
+    }
+
+    /// `IEmotePlayer::GetSmoothing`.
+    pub fn smoothing(&self) -> bool {
+        self.emote.player().smoothing()
+    }
+
+    /// `IEmotePlayer::SetQueuing`.
+    pub fn set_queuing(&mut self, state: bool) {
+        self.emote.player_mut().set_queuing(state);
+        self.dirty = true;
+    }
+
+    /// `IEmotePlayer::GetQueuing`.
+    pub fn queuing(&self) -> bool {
+        self.emote.player().queuing()
+    }
+
+    /// Hair scale.
+    pub fn set_hair_scale(&mut self, value: f32) -> Result<(), EmoteError> {
+        self.emote.player_mut().set_hair_scale(value);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Hair scale getter.
+    pub fn hair_scale(&self) -> f32 {
+        self.emote.player().hair_scale()
+    }
+
+    /// Bust scale.
+    pub fn set_bust_scale(&mut self, value: f32) -> Result<(), EmoteError> {
+        self.emote.player_mut().set_bust_scale(value);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Bust scale getter.
+    pub fn bust_scale(&self) -> f32 {
+        self.emote.player().bust_scale()
+    }
+
+    /// Parts scale.
+    pub fn set_parts_scale(&mut self, value: f32) -> Result<(), EmoteError> {
+        self.emote.player_mut().set_parts_scale(value);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Parts scale getter.
+    pub fn parts_scale(&self) -> f32 {
+        self.emote.player().parts_scale()
+    }
+
+    /// Differential variable setter.
     pub fn set_variable_diff(
         &mut self,
         module: &str,
         name: &str,
         value: f32,
-        frame_count: f32,
+        duration: f32,
         easing: f32,
     ) -> Result<(), EmoteError> {
         self.emote
-            .runtime
-            .set_variable_diff(module, name, value, frame_count, easing)?;
+            .player_mut()
+            .set_variable_diff(module, name, value, duration, easing)?;
+        self.dirty = true;
         Ok(())
     }
 
-    /// `IEmotePlayer::GetVariableDiff`.
+    /// Differential variable getter. The native runtime always reports a
+    /// value for a well-formed module/name pair.
     pub fn get_variable_diff(&self, module: &str, name: &str) -> Option<f32> {
-        self.emote.runtime.get_variable_diff(module, name)
+        Some(self.emote.player().get_variable_diff(module, name))
     }
 
-    // ---------------------------------------------------------------------
-    // Physics controls
-    // ---------------------------------------------------------------------
+    /// `IEmotePlayer::CountVariableFrameAt`.
+    pub fn variable_frame_count_at(&self, index: usize) -> Option<usize> {
+        self.variable_label_at(index)?;
+        let index = u32::try_from(index).ok()?;
+        Some(self.emote.player().variable_frame_count(index) as usize)
+    }
+
+    /// `IEmotePlayer::GetVariableFrameLabelAt`.
+    pub fn variable_frame_label_at(&self, index: usize, frame: usize) -> Option<String> {
+        let count = self.variable_frame_count_at(index)?;
+        if frame >= count {
+            return None;
+        }
+        self.emote
+            .player()
+            .variable_frame_label_at(index as u32, frame as u32)
+    }
+
+    /// `IEmotePlayer::GetVariableFrameValueAt`.
+    pub fn variable_frame_value_at(&self, index: usize, frame: usize) -> Option<f32> {
+        let count = self.variable_frame_count_at(index)?;
+        if frame >= count {
+            return None;
+        }
+        Some(
+            self.emote
+                .player()
+                .variable_frame_value_at(index as u32, frame as u32),
+        )
+    }
+
+    /// Active timeline count.
+    pub fn playing_timeline_count(&self) -> usize {
+        self.emote.player().playing_timeline_count() as usize
+    }
+
+    /// Active timeline label.
+    pub fn playing_timeline_label_at(&self, index: usize) -> Option<String> {
+        if index >= self.playing_timeline_count() {
+            return None;
+        }
+        self.emote.player().playing_timeline_label_at(index as u32)
+    }
+
+    /// Active timeline flags.
+    pub fn playing_timeline_flags_at(&self, index: usize) -> Option<u32> {
+        if index >= self.playing_timeline_count() {
+            return None;
+        }
+        Some(self.emote.player().playing_timeline_flags_at(index as u32))
+    }
+
+    /// Timeline blend ratio.
+    pub fn set_timeline_blend_ratio(
+        &mut self,
+        label: &str,
+        ratio: f32,
+        duration: f32,
+        easing: f32,
+        stop: bool,
+    ) -> Result<(), EmoteError> {
+        self.emote
+            .player_mut()
+            .set_timeline_blend_ratio(label, ratio, duration, easing, stop)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Timeline blend ratio getter.
+    pub fn timeline_blend_ratio(&self, label: &str) -> f32 {
+        self.emote.player().timeline_blend_ratio(label)
+    }
+
+    /// Fade a timeline in.
+    pub fn fade_in_timeline(
+        &mut self,
+        label: &str,
+        frames: f32,
+        easing: f32,
+    ) -> Result<(), EmoteError> {
+        self.emote
+            .player_mut()
+            .fade_in_timeline(label, frames, easing)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Fade a timeline out.
+    pub fn fade_out_timeline(
+        &mut self,
+        label: &str,
+        frames: f32,
+        easing: f32,
+    ) -> Result<(), EmoteError> {
+        self.emote
+            .player_mut()
+            .fade_out_timeline(label, frames, easing)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Timed color.
+    pub fn set_color_timed(&mut self, rgba: u32, duration: f32, easing: f32) {
+        self.emote
+            .player_mut()
+            .set_color_timed(rgba, duration, easing);
+        self.dirty = true;
+    }
+
+    /// Timed grayscale.
+    pub fn set_grayscale_timed(&mut self, value: f32, duration: f32, easing: f32) {
+        self.emote
+            .player_mut()
+            .set_grayscale_timed(value, duration, easing);
+        self.dirty = true;
+    }
+
+    /// Outer rotation.
+    pub fn set_outer_rot(&mut self, radians: f32, duration: f32, easing: f32) {
+        self.emote
+            .player_mut()
+            .set_outer_rot(radians, duration, easing);
+        self.dirty = true;
+    }
+
+    /// Outer rotation getter.
+    pub fn get_outer_rot(&self) -> f32 {
+        self.emote.player().outer_rot()
+    }
 
     /// `IEmotePlayer::SetOuterForce`.
     pub fn set_outer_force(
@@ -878,639 +1201,464 @@ impl EmotePlayer {
         easing: f32,
     ) -> Result<(), EmoteError> {
         self.emote
-            .runtime
+            .player_mut()
             .set_outer_force(label, x, y, frame_count, easing)?;
+        self.dirty = true;
         Ok(())
     }
 
     /// `IEmotePlayer::GetOuterForce`.
     pub fn get_outer_force(&self, label: &str) -> [f32; 2] {
-        self.emote.runtime.inner_player().outer_force(label)
+        let (x, y) = self.emote.player().outer_force(label);
+        [x, y]
     }
 
     /// `IEmotePlayer::StartWind`.
     pub fn start_wind(&mut self, start: f32, goal: f32, speed: f32, pow_min: f32, pow_max: f32) {
         self.emote
-            .runtime
+            .player_mut()
             .start_wind(start, goal, speed, pow_min, pow_max);
+        self.dirty = true;
     }
 
     /// `IEmotePlayer::StopWind`.
     pub fn stop_wind(&mut self) {
-        self.emote.runtime.stop_wind();
-    }
-
-    /// `IEmotePlayer::SetOuterRot`.
-    pub fn set_outer_rot(
-        &mut self,
-        rot: f32,
-        frame_count: f32,
-        easing: f32,
-    ) -> Result<(), EmoteError> {
-        self.emote.runtime.set_outer_rot(rot, frame_count, easing)?;
-        Ok(())
-    }
-
-    /// `IEmotePlayer::GetOuterRot`.
-    pub fn get_outer_rot(&self) -> f32 {
-        self.emote.runtime.inner_player().outer_rot()
-    }
-
-    // ---------------------------------------------------------------------
-    // Timelines
-    // ---------------------------------------------------------------------
-
-    /// `IEmotePlayer::CountMainTimelines`.
-    pub fn main_timeline_count(&self) -> usize {
-        self.main_timelines.len()
-    }
-
-    /// `IEmotePlayer::GetMainTimelineLabelAt`.
-    pub fn main_timeline_label_at(&self, index: usize) -> Option<&str> {
-        self.main_timelines.get(index).map(String::as_str)
-    }
-
-    /// `IEmotePlayer::CountDiffTimelines`.
-    pub fn diff_timeline_count(&self) -> usize {
-        self.diff_timelines.len()
-    }
-
-    /// `IEmotePlayer::GetDiffTimelineLabelAt`.
-    pub fn diff_timeline_label_at(&self, index: usize) -> Option<&str> {
-        self.diff_timelines.get(index).map(String::as_str)
-    }
-
-    /// `IEmotePlayer::CountPlayingTimelines`.
-    pub fn playing_timeline_count(&self) -> usize {
-        self.emote.runtime.playing_timeline_info().len()
-    }
-
-    /// `IEmotePlayer::GetPlayingTimelineLabelAt`.
-    pub fn playing_timeline_label_at(&self, index: usize) -> Option<String> {
-        self.emote
-            .runtime
-            .playing_timeline_info()
-            .get(index)
-            .map(|(label, _)| label.clone())
-    }
-
-    /// `IEmotePlayer::GetPlayingTimelineFlagsAt`.
-    pub fn playing_timeline_flags_at(&self, index: usize) -> Option<u32> {
-        self.emote
-            .runtime
-            .playing_timeline_info()
-            .get(index)
-            .map(|(_, flags)| *flags)
-    }
-
-    /// `IEmotePlayer::IsLoopTimeline`.
-    pub fn is_loop_timeline(&self, label: &str) -> bool {
-        self.emote.runtime.is_loop_timeline(label)
-    }
-
-    /// `IEmotePlayer::GetTimelineTotalFrameCount`.
-    pub fn timeline_total_frame_count(&self, label: &str) -> Option<f32> {
-        self.emote.runtime.timeline_total_frame_count(label)
-    }
-
-    /// `IEmotePlayer::PlayTimeline(label, flags)`.
-    pub fn play_timeline(&mut self, label: &str, flags: u32) -> Result<(), EmoteError> {
-        self.play_timeline_mode(label, TimelinePlayMode::from_flags(flags))
-    }
-
-    /// Play with an explicit [`TimelinePlayMode`] (looping/flag control).
-    pub fn play_timeline_mode(
-        &mut self,
-        label: &str,
-        mode: TimelinePlayMode,
-    ) -> Result<(), EmoteError> {
-        self.emote.play_timeline(label, mode)?;
-        Ok(())
-    }
-
-    /// `IEmotePlayer::IsTimelinePlaying`. An empty label asks whether any
-    /// timeline is playing, matching the native runtime.
-    pub fn is_timeline_playing(&self, label: &str) -> bool {
-        self.emote.runtime.is_timeline_playing(label)
-    }
-
-    /// `IEmotePlayer::StopTimeline`. An empty label stops every timeline.
-    pub fn stop_timeline(&mut self, label: &str) -> Result<(), EmoteError> {
-        self.emote.runtime.stop_timeline(label)?;
-        Ok(())
-    }
-
-    /// `IEmotePlayer::SetTimelineBlendRatio`.
-    pub fn set_timeline_blend_ratio(
-        &mut self,
-        label: &str,
-        value: f32,
-        frame_count: f32,
-        easing: f32,
-        stop_when_blend_done: bool,
-    ) -> Result<(), EmoteError> {
-        self.emote.runtime.set_timeline_blend_ratio(
-            label,
-            value,
-            frame_count,
-            easing,
-            stop_when_blend_done,
-        )?;
-        Ok(())
-    }
-
-    /// `IEmotePlayer::GetTimelineBlendRatio`.
-    pub fn timeline_blend_ratio(&self, label: &str) -> f32 {
-        self.emote.runtime.timeline_blend_ratio(label)
-    }
-
-    /// `IEmotePlayer::FadeInTimeline`.
-    pub fn fade_in_timeline(
-        &mut self,
-        label: &str,
-        frame_count: f32,
-        easing: f32,
-    ) -> Result<(), EmoteError> {
-        self.emote
-            .runtime
-            .fade_in_timeline(label, frame_count, easing)?;
-        Ok(())
-    }
-
-    /// `IEmotePlayer::FadeOutTimeline`.
-    pub fn fade_out_timeline(
-        &mut self,
-        label: &str,
-        frame_count: f32,
-        easing: f32,
-    ) -> Result<(), EmoteError> {
-        self.emote
-            .runtime
-            .fade_out_timeline(label, frame_count, easing)?;
-        Ok(())
-    }
-
-    /// Jump one timeline to an absolute tick (host convenience).
-    pub fn set_timeline_time(&mut self, label: &str, ticks: f32) -> Result<(), EmoteError> {
-        self.emote.runtime.set_timeline_time(label, ticks)?;
-        Ok(())
-    }
-
-    // ---------------------------------------------------------------------
-    // Animation, progress and rendering
-    // ---------------------------------------------------------------------
-
-    /// `IEmotePlayer::IsAnimating`.
-    pub fn is_animating(&self) -> bool {
-        self.emote.runtime.is_animating()
-            || self.coord_tween.is_some()
-            || self.scale_tween.is_some()
-            || self.rot_tween.is_some()
-    }
-
-    /// `IEmotePlayer::Skip`: finish every pending transition immediately.
-    pub fn skip(&mut self) -> Result<(), EmoteError> {
-        if let Some(tween) = self.coord_tween.take() {
-            let value = tween.finish();
-            self.emote.runtime.set_coord(value[0], value[1]);
-        }
-        if let Some(tween) = self.scale_tween.take() {
-            self.emote.runtime.set_scale(tween.finish());
-        }
-        if let Some(tween) = self.rot_tween.take() {
-            self.emote.runtime.set_rot(tween.finish());
-        }
-        self.emote.runtime.inner_player_mut().skip();
-        self.emote.runtime.rebuild_scene()?;
+        self.emote.player_mut().stop_wind();
         self.dirty = true;
-        Ok(())
     }
 
-    /// `IEmotePlayer::Pass`.
-    pub fn pass(&mut self) -> Result<(), EmoteError> {
-        self.emote.runtime.pass()?;
-        Ok(())
+    /// Original-scale flag.
+    pub fn set_as_original_scale(&mut self, enabled: bool) {
+        self.emote.player_mut().set_as_original_scale(enabled);
+        self.dirty = true;
     }
 
-    /// `IEmotePlayer::Progress(frameCount)`.
-    ///
-    /// `frame_count` is in native 1/60-second ticks.
-    pub fn progress(&mut self, frame_count: f32) -> Result<(), EmoteError> {
-        if frame_count.is_finite() && frame_count > 0.0 {
-            self.step_tweens(frame_count);
-        }
-        self.emote.runtime.progress_ticks(frame_count.max(0.0))?;
-        Ok(())
+    /// Original-scale flag getter.
+    pub fn is_as_original_scale(&self) -> bool {
+        self.emote.player().is_as_original_scale()
     }
 
-    /// Advance by wall-clock seconds at the native 60 Hz rate.
-    pub fn update_seconds(&mut self, seconds: f32) -> Result<(), EmoteError> {
-        self.progress(seconds * EMOTE_TICKS_PER_SECOND)
+    /// Official `GetState` subset.
+    pub fn get_state(&self, name: &str) -> f32 {
+        self.emote.player().get_state(name)
     }
 
-    /// Advance by milliseconds, capped like the official JS player (100 ms).
-    pub fn update_milliseconds_capped(&mut self, milliseconds: f32) -> Result<(), EmoteError> {
-        let capped = if milliseconds.is_finite() {
-            milliseconds.clamp(0.0, eluna::EMOTE_UPDATE_MS_CAP)
-        } else {
-            0.0
-        };
-        self.progress(capped * EMOTE_TICKS_PER_SECOND / 1000.0)
+    /// `IEmotePlayer::GetSuitableClearColor` (`0xRRGGBBAA`).
+    pub fn suitable_clear_color(&self) -> u32 {
+        self.emote.player().suitable_clear_color()
     }
 
-    /// `IEmotePlayer::IsModified`.
-    pub fn is_modified(&self) -> bool {
-        self.dirty || self.emote.runtime.is_modified()
+    /// `IEmotePlayer::SetBlinkEnabled`.
+    pub fn set_blink_enabled(&mut self, enabled: bool) {
+        self.emote.player_mut().set_blink_enabled(enabled);
+        self.dirty = true;
     }
 
-    /// Explicitly clear the modified flag.
-    pub fn clear_modified(&mut self) {
-        self.dirty = false;
-        self.emote.runtime.clear_modified();
+    /// `IEmotePlayer::GetBlinkEnabled`.
+    pub fn blink_enabled(&self) -> bool {
+        self.emote.player().blink_enabled()
     }
-
-    /// Build the draw plan for the current evaluated scene.
-    ///
-    /// A hidden player has no draw items, matching `Hide` + `Render`.
-    pub fn plan(&self) -> RenderPlan {
-        if self.is_hidden() {
-            RenderPlan::empty(self.canvas)
-        } else {
-            self.emote.plan(self.canvas)
-        }
-    }
-
-    /// Effective camera: official player transform, then the host/auto view.
-    pub fn effective_view(&self) -> ViewTransform {
-        let inner = self.emote.runtime.inner_player();
-        let scale = inner.scale();
-        let mut coord = inner.coord();
-        // Official `IEmotePlayer::transform_order_mask_t` position channel:
-        // `POSITION_TRANSLATE_TO_SCALE` folds the coordinate into the scale
-        // before the shader adds it. The default mask sets this bit, so the
-        // coordinate is scaled by the player scale in the normal case.
-        if (inner.transform_order_mask() & transform_order_mask::POSITION_TRANSLATE_TO_SCALE) != 0 {
-            coord[0] *= scale;
-            coord[1] *= scale;
-        }
-        let player = ViewTransform::player(self.model_center, coord, scale, inner.rot());
-        player.compose(self.outer_view.unwrap_or(self.auto_view))
-    }
-
-    /// `IEmotePlayer::Render` for the wgpu path.
-    ///
-    /// Returns a view over the player's cached `Rgba8Unorm` target. The kernel
-    /// composites it with its own layer transform; no implicit D3D9 target is
-    /// involved.
-    pub fn render(&mut self) -> Result<GpuFrame, EmoteError> {
-        let plan = self.plan();
-        let view = self.effective_view();
-        let renderer = self
-            .renderer
-            .as_mut()
-            .ok_or(EmoteError::NotReady(Capability::DataOnly))?;
-        if self.textures.is_empty() {
-            renderer.render_uploaded(&plan, view)
-        } else {
-            renderer.render(&plan, &self.textures, view)
-        }
-    }
-
-    /// Read a rendered frame back as tightly packed RGBA8 (screenshots/tests).
-    pub fn read_frame(&self, frame: &GpuFrame) -> Result<Vec<u8>, EmoteError> {
-        self.renderer
-            .as_ref()
-            .ok_or(EmoteError::NotReady(Capability::DataOnly))?
-            .read_frame(frame)
-    }
-
-    /// CPU reference render of the same plan (tests, screenshots, diagnostics).
-    pub fn render_cpu(&self) -> Result<(RenderImage, SoftStats), EmoteError> {
-        if self.textures.is_empty() {
-            return Err(EmoteError::UnsupportedFeature(
-                "CPU render after releasing decoded textures",
-            ));
-        }
-        let plan = self.plan();
-        let view = self.effective_view();
-        soft::render_with_textures(&plan, &self.textures, view)
-    }
-
-    // ---------------------------------------------------------------------
-    // Stereovision and character profile
-    // ---------------------------------------------------------------------
 
     /// `IEmotePlayer::SetStereovisionEnabled`.
-    pub fn set_stereovision_enabled(&mut self, state: bool) -> Result<(), EmoteError> {
-        self.emote.runtime.set_stereovision_enabled(state)?;
+    pub fn set_stereovision_enabled(&mut self, enabled: bool) -> Result<(), EmoteError> {
+        self.emote.player_mut().set_stereovision_enabled(enabled);
+        self.dirty = true;
         Ok(())
     }
 
     /// `IEmotePlayer::GetStereovisionEnabled`.
     pub fn stereovision_enabled(&self) -> bool {
-        self.emote.runtime.stereovision_enabled()
+        self.emote.player().stereovision_enabled()
+    }
+
+    /// Backwards-compatible alias for [`Self::stereovision_enabled`].
+    pub fn get_stereovision_enabled(&self) -> bool {
+        self.stereovision_enabled()
+    }
+
+    /// Native stereovision volume (`SetStereovisionVolume`).
+    pub fn set_stereovision_volume(&mut self, value: f32) {
+        self.emote.player_mut().set_stereovision_volume(value);
+        self.dirty = true;
+    }
+
+    /// Native stereovision volume getter.
+    pub fn get_stereovision_volume(&self) -> f32 {
+        self.emote.player().stereovision_volume()
     }
 
     /// Native stereovision level. The official header calls the same control
-    /// `SetStereovisionVolume`; the runtime's name is kept because the native
-    /// field is `level`.
+    /// `SetStereovisionVolume`; this alias keeps the older name.
     pub fn set_stereovision_level(&mut self, level: f32) -> Result<(), EmoteError> {
-        self.emote.runtime.set_stereovision_level(level)?;
+        self.set_stereovision_volume(level);
         Ok(())
     }
 
     /// Native stereovision level.
     pub fn stereovision_level(&self) -> f32 {
-        self.emote.runtime.stereovision_level()
+        self.get_stereovision_volume()
     }
 
-    /// Native stereovision FOV (official `SetStereovisionParallaxRatio` exists
-    /// in later SDK headers but has no recovered equivalence here).
+    /// Native stereovision parallax (`SetStereovisionParallaxRatio`). The old
+    /// facade called this control `fov`; both names address the same value.
+    pub fn set_stereovision_parallax(&mut self, value: f32) {
+        self.emote.player_mut().set_stereovision_parallax(value);
+        self.dirty = true;
+    }
+
+    /// Native stereovision parallax getter.
+    pub fn get_stereovision_parallax(&self) -> f32 {
+        self.emote.player().stereovision_parallax()
+    }
+
+    /// Native stereovision FOV (alias of the parallax ratio).
     pub fn set_stereovision_fov(&mut self, fov: f32) -> Result<(), EmoteError> {
-        self.emote.runtime.set_stereovision_fov(fov)?;
+        self.set_stereovision_parallax(fov);
         Ok(())
     }
 
     /// Native stereovision FOV.
     pub fn stereovision_fov(&self) -> f32 {
-        self.emote.runtime.stereovision_fov()
+        self.get_stereovision_parallax()
+    }
+
+    /// Stereovision screen.
+    pub fn set_stereovision_screen(&mut self, screen: u32) {
+        self.emote.player_mut().set_stereovision_screen(screen);
+        self.dirty = true;
+    }
+
+    /// Stereovision screen getter.
+    pub fn get_stereovision_screen(&self) -> u32 {
+        self.emote.player().stereovision_screen()
     }
 
     /// `IEmotePlayer::SetStereovisionRenderScreen`.
     pub fn set_stereovision_render_screen(&mut self, index: usize) -> Result<(), EmoteError> {
-        self.emote.runtime.set_stereovision_screen_index(index)?;
+        let screen = u32::try_from(index).map_err(|_| {
+            EmoteError::UnsupportedFeature("IEmotePlayer::SetStereovisionRenderScreen range")
+        })?;
+        self.set_stereovision_screen(screen);
         Ok(())
     }
 
     /// `IEmotePlayer::GetStereovisionRenderScreen`.
     pub fn stereovision_render_screen(&self) -> usize {
-        self.emote.runtime.stereovision_screen_index()
+        self.get_stereovision_screen() as usize
     }
 
-    /// `IEmotePlayer::IsCharaProfileAvailable`.
+    /// Character profile availability.
     pub fn is_chara_profile_available(&self) -> bool {
-        self.emote.runtime.is_chara_profile_available()
+        self.emote.player().chara_profile_available()
     }
 
-    /// `IEmotePlayer::GetCharaHeight`.
+    /// `IEmotePlayer::GetCharaHeight`; `None` when the model has no profile.
     pub fn chara_height(&self) -> Option<f32> {
-        self.emote.runtime.chara_height()
+        self.emote
+            .player()
+            .chara_profile_available()
+            .then(|| self.emote.player().chara_height())
     }
 
     /// `IEmotePlayer::CountCharaProfiles`.
     pub fn chara_profile_count(&self) -> usize {
-        self.chara_profiles.len()
+        self.emote.player().chara_profile_count() as usize
     }
 
     /// `IEmotePlayer::GetCharaProfileLabelAt`.
-    pub fn chara_profile_label_at(&self, index: usize) -> Option<&str> {
-        self.chara_profiles.get(index).map(String::as_str)
+    pub fn chara_profile_label_at(&self, index: usize) -> Option<String> {
+        if index >= self.chara_profile_count() {
+            return None;
+        }
+        self.emote.player().chara_profile_label_at(index as u32)
     }
 
-    /// `IEmotePlayer::GetCharaProfile`.
-    pub fn chara_profile(&self, label: &str) -> Option<f32> {
-        self.emote.runtime.chara_profile_value(label)
+    /// `IEmotePlayer::GetCharaProfile`; unknown labels stay explicit.
+    pub fn chara_profile(&self, key: &str) -> Option<f32> {
+        let known = (0..self.chara_profile_count())
+            .filter_map(|index| self.emote.player().chara_profile_label_at(index as u32))
+            .any(|label| label == key);
+        known.then(|| self.emote.player().chara_profile(key))
     }
 
-    // ---------------------------------------------------------------------
-    // Internal tweens
-    // ---------------------------------------------------------------------
-
-    fn step_tweens(&mut self, ticks: f32) {
-        if let Some(tween) = &mut self.coord_tween {
-            let (value, done) = tween.step(ticks);
-            self.emote.runtime.set_coord(value[0], value[1]);
-            if done {
-                self.coord_tween = None;
-            }
-        }
-        if let Some(tween) = &mut self.scale_tween {
-            let (value, done) = tween.step(ticks);
-            self.emote.runtime.set_scale(value);
-            if done {
-                self.scale_tween = None;
-            }
-        }
-        if let Some(tween) = &mut self.rot_tween {
-            let (value, done) = tween.step(ticks);
-            self.emote.runtime.set_rot(value);
-            if done {
-                self.rot_tween = None;
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Tween {
-    start: f32,
-    target: f32,
-    elapsed: f32,
-    duration: f32,
-    exponent: f32,
-}
-
-impl Tween {
-    fn new(start: f32, target: f32, duration: f32, exponent: f32) -> Self {
-        Self {
-            start,
-            target,
-            elapsed: 0.0,
-            duration: duration.max(0.0),
-            exponent,
-        }
+    /// Restore a captured state blob.
+    pub fn restore_state(&mut self, data: &[u8]) -> Result<(), EmoteError> {
+        self.emote.player_mut().restore_state(data)?;
+        self.dirty = true;
+        Ok(())
     }
 
-    fn step(&mut self, ticks: f32) -> (f32, bool) {
-        self.elapsed = (self.elapsed + ticks).min(self.duration);
-        let t = if self.duration <= 0.0 {
-            1.0
-        } else {
-            (self.elapsed / self.duration).clamp(0.0, 1.0)
+    /// Recreate the core.
+    pub fn init_core(&mut self) {
+        self.emote.player_mut().init_core();
+        self.dirty = true;
+    }
+
+    /// Finish non-looping timelines.
+    pub fn skip(&mut self) -> Result<(), EmoteError> {
+        self.emote.player_mut().skip();
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Advance through non-looping timelines.
+    pub fn pass(&mut self) -> Result<(), EmoteError> {
+        self.emote.player_mut().pass();
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Step one frame.
+    pub fn step(&mut self) {
+        self.emote.player_mut().step();
+        self.dirty = true;
+    }
+
+    /// Render the current pose to CPU pixels.
+    pub fn render_cpu(&mut self) -> Result<(RenderImage, SoftStats), EmoteError> {
+        let frame = self.emote.render_cpu(self.canvas)?;
+        let visible = frame.visible_pixels();
+        let image = RenderImage {
+            width: frame.width,
+            height: frame.height,
+            rgba8: frame.pixels,
         };
-        let value = self.start + (self.target - self.start) * t.powf(self.exponent);
-        (value, t >= 1.0)
-    }
-
-    fn finish(self) -> f32 {
-        self.target
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Tween2 {
-    start: [f32; 2],
-    target: [f32; 2],
-    elapsed: f32,
-    duration: f32,
-    exponent: f32,
-}
-
-impl Tween2 {
-    fn new(start: [f32; 2], target: [f32; 2], duration: f32, exponent: f32) -> Self {
-        Self {
-            start,
-            target,
-            elapsed: 0.0,
-            duration: duration.max(0.0),
-            exponent,
-        }
-    }
-
-    fn step(&mut self, ticks: f32) -> ([f32; 2], bool) {
-        self.elapsed = (self.elapsed + ticks).min(self.duration);
-        let t = if self.duration <= 0.0 {
-            1.0
-        } else {
-            (self.elapsed / self.duration).clamp(0.0, 1.0)
+        let stats = SoftStats {
+            covered: visible,
+            ..SoftStats::default()
         };
-        let eased = t.powf(self.exponent);
-        (
-            [
-                self.start[0] + (self.target[0] - self.start[0]) * eased,
-                self.start[1] + (self.target[1] - self.start[1]) * eased,
-            ],
-            t >= 1.0,
-        )
+        Ok((image, stats))
     }
 
-    fn finish(self) -> [f32; 2] {
-        self.target
+    fn ensure_target(&mut self, width: u32, height: u32) {
+        let needs = self
+            .target
+            .as_ref()
+            .is_none_or(|target| target.width != width || target.height != height);
+        if !needs {
+            return;
+        }
+        let device = self
+            .device
+            .as_ref()
+            .expect("ensure_target is only called with a device");
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("yu-emote serica frame"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TARGET_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        self.target = Some(Target {
+            texture,
+            width,
+            height,
+        });
+    }
+
+    /// Render and upload to the host device.
+    pub fn render(&mut self) -> Result<GpuFrame, EmoteError> {
+        if self.device.is_none() {
+            return Err(EmoteError::NotReady(Capability::DataOnly));
+        }
+        let queue = self
+            .queue
+            .clone()
+            .ok_or(EmoteError::NotReady(Capability::DataOnly))?;
+        if self.native.is_some() {
+            let trace = std::env::var_os("YURIS_GPU_TRACE").is_some();
+            let plan_started = std::time::Instant::now();
+            let plan = self
+                .emote
+                .player()
+                .prepare_plan(self.canvas[0], self.canvas[1])?;
+            if trace {
+                eprintln!("prepare plan: {:?}", plan_started.elapsed());
+            }
+            self.ensure_target(plan.width(), plan.height());
+            let target = self
+                .target
+                .as_ref()
+                .ok_or_else(|| EmoteError::Gpu("no native render target".to_owned()))?;
+            let native = self
+                .native
+                .as_mut()
+                .ok_or_else(|| EmoteError::Gpu("no native renderer".to_owned()))?;
+            match native.render(&plan, &target.texture) {
+                Ok(stats) => {
+                    let view = target
+                        .texture
+                        .create_view(&wgpu::TextureViewDescriptor::default());
+                    self.dirty = false;
+                    return Ok(GpuFrame {
+                        view,
+                        width: plan.width(),
+                        height: plan.height(),
+                        stats,
+                    });
+                }
+                Err(NativeError::Unsupported(_reason)) => {
+                    // Fall through to the CPU compositor and upload path. The
+                    // returned stats have `native == false`, so callers can tell
+                    // which path produced the frame.
+                }
+                Err(NativeError::Gpu(message)) => return Err(EmoteError::Gpu(message)),
+            }
+        }
+        let (image, _stats) = self.render_cpu()?;
+        self.ensure_target(image.width, image.height);
+        let target = self
+            .target
+            .as_ref()
+            .ok_or_else(|| EmoteError::Gpu("no Serica upload target".to_owned()))?;
+        let unpadded = image.width as usize * 4;
+        let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        let padded = unpadded.div_ceil(alignment) * alignment;
+        let padded_buffer: Vec<u8>;
+        let (bytes, row_bytes) = if padded == unpadded {
+            (image.rgba8.as_slice(), unpadded)
+        } else {
+            padded_buffer = {
+                let mut buffer = vec![0u8; padded * image.height as usize];
+                for row in 0..image.height as usize {
+                    let source = &image.rgba8[row * unpadded..(row + 1) * unpadded];
+                    buffer[row * padded..row * padded + unpadded].copy_from_slice(source);
+                }
+                buffer
+            };
+            (padded_buffer.as_slice(), padded)
+        };
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes as u32),
+                rows_per_image: Some(image.height),
+            },
+            wgpu::Extent3d {
+                width: image.width,
+                height: image.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = target
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.dirty = false;
+        Ok(GpuFrame {
+            view,
+            width: image.width,
+            height: image.height,
+            stats: GpuStats::default(),
+        })
+    }
+
+    /// Read a rendered frame back to RGBA8.
+    pub fn read_frame(&self, frame: &GpuFrame) -> Result<Vec<u8>, EmoteError> {
+        let target = self
+            .target
+            .as_ref()
+            .ok_or_else(|| EmoteError::Gpu("no rendered target".to_owned()))?;
+        let width = frame.width;
+        let height = frame.height;
+        let unpadded = u64::from(width) * 4;
+        let alignment = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let padded = unpadded.div_ceil(alignment) * alignment;
+        let device = self
+            .device
+            .as_ref()
+            .ok_or(EmoteError::NotReady(Capability::DataOnly))?;
+        let queue = self
+            .queue
+            .as_ref()
+            .ok_or(EmoteError::NotReady(Capability::DataOnly))?;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("yu-emote serica readback"),
+            size: padded * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("yu-emote serica readback"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded as u32),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        let slice = buffer.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| EmoteError::Gpu(format!("poll: {error}")))?;
+        receiver
+            .recv()
+            .map_err(|_| EmoteError::Gpu("readback callback lost".to_owned()))?
+            .map_err(|error| EmoteError::Gpu(format!("map: {error}")))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|error| EmoteError::Gpu(format!("mapped range: {error}")))?;
+        let mut rgba = Vec::with_capacity((unpadded * u64::from(height)) as usize);
+        for row in 0..height as usize {
+            let start = row * padded as usize;
+            rgba.extend_from_slice(&mapped[start..start + unpadded as usize]);
+        }
+        drop(mapped);
+        buffer.unmap();
+        Ok(rgba)
+    }
+
+    /// Decoded texture pages keyed by atlas index.
+    pub fn textures(&self) -> Result<BTreeMap<u32, DecodedTexture>, EmoteError> {
+        self.emote.textures()
+    }
+
+    /// Serica owns the atlases; releasing them is a no-op for now.
+    pub fn release_decoded_textures(&mut self) {}
+
+    /// Seek a timeline by restarting and advancing.
+    pub fn set_timeline_time(&mut self, label: &str, ticks: f32) -> Result<(), EmoteError> {
+        let looping = self.emote.is_loop_timeline(label);
+        self.emote.stop_timeline("")?;
+        self.emote.play_timeline(label, looping)?;
+        self.emote.advance_ticks(ticks.max(0.0))?;
+        self.dirty = true;
+        Ok(())
     }
 }
-
-/// Native easing conversion (`sub_1026AD10`) used by the official scalar
-/// transitions: `0`/non-finite = linear, negative = `1/(1-e)`, positive =
-/// `e+1`; the result is the exponent of `pow(progress, exponent)`.
-fn native_easing_exponent(easing: f32) -> f32 {
-    if !easing.is_finite() || easing == 0.0 {
-        1.0
-    } else if easing < 0.0 {
-        1.0 / (1.0 - easing)
-    } else {
-        easing + 1.0
-    }
-}
-
-/// Support classification for one official method family.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum OfficialSupport {
-    /// Implemented with the official semantics.
-    Supported,
-    /// State is stored/queried, but the renderer does not consume it yet.
-    StateOnly,
-    /// Explicitly unavailable; callers get an error or a documented absence.
-    Unsupported,
-    /// D3D9/COM-specific; not meaningful on the wgpu path.
-    NotApplicable,
-}
-
-/// Compact support ledger for the official `IEmotePlayer`/`IEmoteDevice`
-/// surface. The detailed mapping is in `docs/official-api.md`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct OfficialApiSupport {
-    /// `YSEmote.dll` ordinal-1 interface version.
-    pub version: u32,
-    /// Methods implemented with official semantics.
-    pub supported: &'static [&'static str],
-    /// Methods whose state is kept but not yet rendered.
-    pub state_only: &'static [&'static str],
-    /// Methods that are explicitly unavailable.
-    pub unsupported: &'static [&'static str],
-    /// COM/D3D9-only methods with no wgpu equivalent.
-    pub not_applicable: &'static [&'static str],
-}
-
-/// Official API support ledger for this build.
-pub fn official_api_support() -> &'static OfficialApiSupport {
-    &OFFICIAL_API_SUPPORT
-}
-
-/// Static support ledger (see [`official_api_support`]).
-pub const OFFICIAL_API_SUPPORT: OfficialApiSupport = OfficialApiSupport {
-    version: OFFICIAL_INTERFACE_VERSION,
-    supported: &[
-        "IEmoteDevice::CreatePlayer",
-        "IEmoteDevice::SetScreenRect",
-        "IEmoteDevice::GetMaskMode",
-        "IEmoteDevice::SetMaskMode(alpha)",
-        "IEmoteDevice::GetMipMapEnabled",
-        "IEmotePlayer::Show",
-        "IEmotePlayer::Hide",
-        "IEmotePlayer::IsHidden",
-        "IEmotePlayer::SetQueuing/GetQueuing",
-        "IEmotePlayer::SetHairScale/GetHairScale",
-        "IEmotePlayer::SetPartsScale/GetPartsScale",
-        "IEmotePlayer::SetBustScale/GetBustScale",
-        "IEmotePlayer::SetCoord/GetCoord",
-        "IEmotePlayer::SetScale/GetScale",
-        "IEmotePlayer::SetRot/GetRot",
-        "IEmotePlayer::CountVariables",
-        "IEmotePlayer::GetVariableLabelAt",
-        "IEmotePlayer::CountVariableFrameAt",
-        "IEmotePlayer::GetVariableFrameLabelAt",
-        "IEmotePlayer::GetVariableFrameValueAt",
-        "IEmotePlayer::SetVariable/GetVariable",
-        "IEmotePlayer::SetVariableDiff/GetVariableDiff",
-        "IEmotePlayer::SetOuterForce/GetOuterForce",
-        "IEmotePlayer::StartWind/StopWind",
-        "IEmotePlayer::CountMainTimelines",
-        "IEmotePlayer::GetMainTimelineLabelAt",
-        "IEmotePlayer::CountDiffTimelines",
-        "IEmotePlayer::GetDiffTimelineLabelAt",
-        "IEmotePlayer::CountPlayingTimelines",
-        "IEmotePlayer::GetPlayingTimelineLabelAt",
-        "IEmotePlayer::GetPlayingTimelineFlagsAt",
-        "IEmotePlayer::IsLoopTimeline",
-        "IEmotePlayer::GetTimelineTotalFrameCount",
-        "IEmotePlayer::PlayTimeline",
-        "IEmotePlayer::IsTimelinePlaying",
-        "IEmotePlayer::StopTimeline",
-        "IEmotePlayer::SetTimelineBlendRatio/GetTimelineBlendRatio",
-        "IEmotePlayer::FadeInTimeline",
-        "IEmotePlayer::FadeOutTimeline",
-        "IEmotePlayer::IsAnimating",
-        "IEmotePlayer::Skip",
-        "IEmotePlayer::Pass",
-        "IEmotePlayer::Progress",
-        "IEmotePlayer::IsModified",
-        "IEmotePlayer::Render",
-        "IEmotePlayer::SetStereovisionEnabled/GetStereovisionEnabled",
-        "IEmotePlayer::SetStereovisionRenderScreen/GetStereovisionRenderScreen",
-        "IEmotePlayer::IsCharaProfileAvailable",
-        "IEmotePlayer::GetCharaHeight",
-        "IEmotePlayer::CountCharaProfiles",
-        "IEmotePlayer::GetCharaProfileLabelAt",
-        "IEmotePlayer::GetCharaProfile",
-        "IEmotePlayer::SetOuterRot/GetOuterRot",
-    ],
-    state_only: &[
-        "IEmoteDevice::SetMaskRegionClipping/GetMaskRegionClipping",
-        "IEmotePlayer::SetColor/GetColor",
-        "IEmotePlayer::SetGrayscale/GetGrayscale",
-        "IEmotePlayer::SetSmoothing/GetSmoothing",
-        "IEmotePlayer::SetMeshDivisionRatio/GetMeshDivisionRatio",
-        "IEmoteDevice::SetProtectTranslucentTextureColor",
-        "IEmoteDevice::SetMaxTextureSize",
-    ],
-    unsupported: &[
-        "IEmotePlayer::Clone",
-        "IEmotePlayer::AssignState",
-        "IEmotePlayer::SetColor(timed)",
-        "IEmotePlayer::SetGrayscale(timed)",
-        "IEmotePlayer::SetStereovisionVolume/GetStereovisionVolume",
-        "IEmotePlayer::SetStereovisionParallaxRatio/GetStereovisionParallaxRatio",
-        "IEmoteDevice::SetMaskMode(stencil)",
-        "IEmoteDevice::SetShaderModel(D3D9)",
-        "IEmoteDevice::SetMipMapEnabled(true)",
-        "IEmoteDevice::SetAlphaOp",
-        "IEmoteDevice::SetPixelateDivision",
-    ],
-    not_applicable: &[
-        "IEmotePlayer::AddRef/Release/RefCount",
-        "IEmoteDevice::AddRef/Release/RefCount",
-        "IEmoteDevice::OnDeviceLost",
-        "IEmoteDevice::OnRenderTarget",
-        "IEmoteDevice::GetAvailableShaderModel(D3D9)",
-    ],
-};

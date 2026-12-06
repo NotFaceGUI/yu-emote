@@ -1,0 +1,15 @@
+# Build outputs and local caches
+/build/
+/build-*/
+/dist-*/
+/install/
+__pycache__/
+*.pyc
+*.a
+*.so
+*.dll
+*.exe
+*.o
+*.obj
+*.psb
+CMakeUserPresets.json

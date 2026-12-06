@@ -11,17 +11,9 @@ pub enum EmoteError {
     #[error("I/O: {0}")]
     Io(#[from] io::Error),
 
-    /// The PSB container could not be decoded.
-    #[error("PSB: {0}")]
-    Psb(#[from] eluna::PsbError),
-
-    /// The E-mote schema in the PSB tree could not be interpreted.
-    #[error("E-mote schema: {0}")]
-    Schema(#[from] eluna::EmoteSchemaError),
-
-    /// The runtime rejected a control call.
-    #[error("E-mote runtime: {0}")]
-    Runtime(#[from] eluna::EmoteRuntimeError),
+    /// The Serica core rejected a call.
+    #[error("Serica: {0}")]
+    Serica(#[from] serica_sys::Error),
 
     /// A model does not contain the requested motion.
     #[error("unknown motion `{0}`")]

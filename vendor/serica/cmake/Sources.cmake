@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+set(motion_sources
+  src/emote_apilog.cpp
+  src/emote_backend.cpp
+  src/emote_player.cpp
+  src/emote_transition.cpp
+  src/psb_apilog.cpp
+  src/psb_blink.cpp
+  src/psb_blend.cpp
+  src/psb_compositor.cpp
+  src/psb_controls.cpp
+  src/psb_graph_control.cpp
+  src/psb_document.cpp
+  src/psb_mdf.cpp
+  src/psb_mesh_combinator.cpp
+  src/psb_model.cpp
+  src/psb_physics.cpp
+  src/psb_player.cpp
+  src/psb_player_metadata.cpp
+  src/psb_spatial.cpp
+  src/psb_state.cpp
+  src/psb_stereovision.cpp
+  src/psb_wind.cpp
+)

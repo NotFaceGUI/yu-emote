@@ -6,43 +6,43 @@
 //! load E-mote models through an optional plugin (`YSEmote.dll` →
 //! `emotedriver.dll`). This crate provides the YU-RIS-facing pieces:
 //!
-//! - [`psb`]: PSB/MDF access, body decryption with an explicit per-game key
-//!   and embedded resource ranges;
-//! - [`runtime`]: load and drive an E-mote model;
-//! - [`texture`]: `RGBA4444` / 32-bpp / RL texture decoding;
-//! - [`plan`]: evaluated scene → textured triangle draw plan;
-//! - [`soft`]: deterministic CPU rasterizer used for screenshots and the demo;
-//! - [`gpu`]: wgpu backend on a host-owned device;
+//! - [`serica`]: Serica-backed model/player wrapper, PSB v2/v3/v4 loading,
+//!   timelines, variables and the CPU compositor;
+//! - [`runtime`]: the [`Emote`] alias, [`TimelinePlayMode`] and the native
+//!   tick rate;
+//! - [`soft`]: `RenderImage`, statistics and the host camera transform;
+//! - [`gpu`]: wgpu frame types and the headless device helper;
 //! - [`player`]: official `IEmoteDevice`/`IEmotePlayer`-shaped facade for the
-//!   YU-RIS kernel (device/player state, timelines, progress, render);
+//!   YU-RIS kernel (device/player state, timelines, progress, native render);
+//! - [`texture`]: decoded texture-page data;
 //! - [`yuris`]: YU-RIS `EMOTE` parameter recording, capability reporting,
 //!   suspension and dirty-frame tracking.
 //!
 //! ## Runtime ownership
 //!
-//! The animation core is **not** implemented in this crate. PSB parsing,
-//! motion/timeline evaluation, mesh-chain deformation, anchors, clips, joins,
-//! physics and the SDK state machine come from the vendored
-//! [`eluna`](https://github.com/xmoezzz/eluna) runtime under `vendor/eluna`
-//! (MPL-2.0). This crate adapts that runtime to YU-RIS data and to rendering.
+//! The animation core is the vendored
+//! [`Serica`](https://github.com/PorisRora/Serica) C++17 runtime under
+//! `vendor/serica` (GPL-3.0-or-later), reached through the safe
+//! `serica-sys` bridge. `yu-emote` itself keeps `#![forbid(unsafe_code)]`.
+//! [`player::EmotePlayer::render`] executes Serica's `GpuFramePlan` natively on
+//! the host's `wgpu` device; [`serica::SericaEmote::render_cpu`] remains the
+//! deterministic CPU oracle.
 //!
-//! Vendor provenance and the one local PSB v4 parsing fix are documented in
-//! `vendor/eluna/PROVENANCE.md`. See `NOTICE` and `README.md` for licensing.
+//! Vendor provenance and local fixes are documented in
+//! `vendor/serica/PROVENANCE.md`. See `NOTICE` and `README.md` for licensing;
+//! the combined crate is GPL-3.0-or-later because it embeds Serica.
 //!
 //! ## Example
 //!
 //! ```no_run
-//! use yu_emote::{Emote, soft};
+//! use yu_emote::{Emote, TimelinePlayMode};
 //!
-//! let mut emote = Emote::load("model.psb", None, None)?;
-//! emote.play_timeline("idle", yu_emote::TimelinePlayMode::LOOP)?;
+//! let mut emote = Emote::load("model.psb", None)?;
+//! emote.play_timeline_mode("idle", TimelinePlayMode::LOOP)?;
 //! emote.advance_ticks(1.0)?;
 //!
-//! let plan = emote.plan([900, 1400]);
-//! let textures = emote.textures()?;
-//! let view = soft::ViewTransform::fit(&plan, 24.0);
-//! let (image, _stats) = soft::render_with_textures(&plan, &textures, view)?;
-//! # let _ = image;
+//! let frame = emote.render_cpu([900, 1400])?;
+//! # let _ = frame;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
@@ -51,28 +51,24 @@
 
 pub mod error;
 pub mod gpu;
-pub mod plan;
+mod gpu_native;
+pub mod key_search;
 pub mod player;
-pub mod psb;
 pub mod runtime;
+pub mod serica;
 pub mod soft;
 pub mod texture;
 pub mod yuris;
 
-pub use eluna;
 pub use error::EmoteError;
-pub use gpu::{GpuFrame, GpuRenderer, GpuStats};
-pub use plan::{DrawItem, MaskGroup, PlanVertex, RenderPlan};
+pub use gpu::{GpuFrame, GpuStats, TARGET_FORMAT};
 pub use player::{
     EmoteDevice, EmoteDeviceOptions, EmoteMaskMode, EmotePlayer, EmotePlayerOptions,
     OFFICIAL_API_SUPPORT, OFFICIAL_INTERFACE_VERSION, OfficialApiSupport, OfficialSupport,
-    ShaderModel, official_api_support,
+    ShaderModel, YurisEmoteApplication, official_api_support,
 };
-pub use psb::{PsbDocument, PsbFile, PsbValue};
-pub use runtime::{
-    EMOTE_TICKS_PER_SECOND, ElunaPlayer, Emote, EmoteDrawPass, EmoteMeshPatch, EmoteStaticSprite,
-    EmoteTransformMode, TimelinePlayMode,
-};
+pub use runtime::{EMOTE_TICKS_PER_SECOND, Emote, TimelinePlayMode};
+pub use serica::{CpuFrame, SericaEmote};
 pub use texture::DecodedTexture;
 pub use yuris::{Capability, EmoteArg, YurisEmote};
 

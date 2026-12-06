@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Builds the vendored Serica static library and the C ABI shim.
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn cmake_on_path() -> bool {
+    Command::new("cmake")
+        .arg("--version")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+fn find_cmake() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("SERICA_CMAKE") {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if cmake_on_path() {
+        return None; // let the cmake crate resolve it through PATH
+    }
+    let mut candidates = Vec::new();
+    if let Ok(program_files) = env::var("ProgramFiles") {
+        candidates.push(PathBuf::from(program_files).join("CMake/bin/cmake.exe"));
+    }
+    if let Ok(program_files) = env::var("ProgramFiles(x86)") {
+        candidates.push(
+            PathBuf::from(program_files)
+                .join("Microsoft Visual Studio/2022/BuildTools/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe"),
+        );
+    }
+    if let Ok(program_files) = env::var("ProgramFiles") {
+        for edition in ["Community", "Professional", "Enterprise", "BuildTools"] {
+            candidates.push(
+                PathBuf::from(&program_files)
+                    .join("Microsoft Visual Studio/2022")
+                    .join(edition)
+                    .join("Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe"),
+            );
+        }
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+fn emit_link_search(prefix: &Path) {
+    for directory in ["lib", "lib64"] {
+        let path = prefix.join(directory);
+        if path.is_dir() {
+            println!("cargo:rustc-link-search=native={}", path.display());
+        }
+    }
+}
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let serica_dir = manifest_dir.join("../../vendor/serica");
+    if !serica_dir.join("CMakeLists.txt").is_file() {
+        panic!("vendored Serica not found at {}", serica_dir.display());
+    }
+
+    println!("cargo:rerun-if-changed=include/serica_bridge.h");
+    println!("cargo:rerun-if-changed=src/serica_bridge.cpp");
+    println!(
+        "cargo:rerun-if-changed={}",
+        serica_dir.join("CMakeLists.txt").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        serica_dir.join("src").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        serica_dir.join("include").display()
+    );
+    println!("cargo:rerun-if-env-changed=SERICA_CMAKE");
+
+    if let Some(cmake) = find_cmake() {
+        env::set_var("CMAKE", cmake);
+    }
+
+    // MSBuild on this host otherwise uses a TEMP directory that is not
+    // writable by the build account. Keep compiler scratch files inside the
+    // Cargo output tree.
+    if let Ok(out_dir) = env::var("OUT_DIR") {
+        let temp = PathBuf::from(out_dir).join("build-tmp");
+        if std::fs::create_dir_all(&temp).is_ok() {
+            env::set_var("TEMP", &temp);
+            env::set_var("TMP", &temp);
+        }
+    }
+
+    // Keep all C++ objects on one MSVC CRT/_ITERATOR_DEBUG_LEVEL. The bridge
+    // is a C ABI; Rust's debug/release profile does not need a debug C++ CRT.
+    let build_type = "Release";
+
+    // Serica's CMake build is static and C++17. Keep GLES off for the sys
+    // crate: the Rust host owns the GPU backend; Phase 1 uses the CPU
+    // compositor through the producer.
+    let destination = cmake::Config::new(&serica_dir)
+        .define("SERICA_GLES", "OFF")
+        .define("CMAKE_BUILD_TYPE", build_type)
+        .profile(build_type)
+        .build();
+    emit_link_search(&destination);
+
+    let mut bridge = cc::Build::new();
+    bridge
+        .cpp(true)
+        .std("c++17")
+        .file("src/serica_bridge.cpp")
+        .include("include")
+        .include(serica_dir.join("include"))
+        .debug(false)
+        .define("NOMINMAX", None)
+        .flag_if_supported("/utf-8")
+        .flag_if_supported("/EHsc")
+        .flag_if_supported("-fexceptions");
+    bridge.compile("serica_bridge");
+
+    // Emit after the shim so static link order is bridge -> Serica.
+    println!("cargo:rustc-link-lib=static=serica");
+    match env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("linux") | Ok("android") | Ok("freebsd") => {
+            println!("cargo:rustc-link-lib=dylib=stdc++");
+        }
+        Ok("macos") | Ok("ios") => {
+            println!("cargo:rustc-link-lib=dylib=c++");
+        }
+        _ => {}
+    }
+}
