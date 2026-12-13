@@ -1,5 +1,11 @@
 # Official E-mote API mapping
 
+> **Migration note (2026-12):** the animation core is now the vendored Serica
+> C++17 runtime (`vendor/serica`, GPL-3.0-or-later). The previous `eluna`
+> runtime and the `plan`/`soft`/`gpu` renderers have been removed. This document
+> is retained for the audit trail; current API/architecture notes are in
+> `README.md` and `vendor/serica/PROVENANCE.md`.
+
 This is the interface ledger for the kernel handoff: what the official E-mote
 SDK provides, what `yu-emote` exposes in return, and what is deliberately
 missing. The implementation is [`src/player.rs`](../src/player.rs).
@@ -15,8 +21,9 @@ missing. The implementation is [`src/player.rs`](../src/player.rs).
   ordinal `1..3` and `101..256`; `YSEmote.dll` forwards to `emotedriver.dll`.
   Ordinal 1 returns `1000`. Device slots are `101..121`, player slots
   `201..256`. See the kernel's `docs/emote-parity.md` §1.4 and §1.5.
-- Runtime behavior: the vendored `eluna` runtime, which already carries the
-  recovered timeline/transition/physics semantics.
+- Runtime behavior: the vendored `Serica` runtime, which carries the raw PSB
+  v2/v3/v4 loader, timeline/transition/physics evaluation, mesh compiler,
+  masks, stereovision and the recovered YU-RIS v2 compatibility fixes.
 
 `yu-emote` keeps the official **method vocabulary and argument order**. Rust
 does not have default arguments, so official methods with
@@ -49,8 +56,8 @@ same unit as `Progress` and `SetVariable`.
 | Official | `yu-emote` | Status |
 |---|---|---|
 | `Show` / `Hide` / `IsHidden` | `show` / `hide` / `is_hidden` | Supported; hidden players produce an empty plan |
-| `SetSmoothing` / `GetSmoothing` | `set_smoothing` / `smoothing` | State only; the runtime stores it, no consumer yet |
-| `SetMeshDivisionRatio` / `Get…` | `set_mesh_division_ratio` / `mesh_division_ratio` | State only; tessellation still comes from authored plan data |
+| `SetSmoothing` / `GetSmoothing` | `set_smoothing` / `smoothing` | State only; Serica stores it, but atlases are preloaded with the default filter |
+| `SetMeshDivisionRatio` / `Get…` | `set_mesh_division_ratio` / `mesh_division_ratio` | Supported; feeds the compositor's sprite grid |
 | `SetQueuing` / `GetQueuing` | `set_queuing` / `queuing` | Supported |
 | `SetHairScale` / `Get…` | `set_hair_scale` / `hair_scale` | Supported |
 | `SetPartsScale` / `Get…` | `set_parts_scale` / `parts_scale` | Supported |
@@ -58,8 +65,8 @@ same unit as `Progress` and `SetVariable`.
 | `SetCoord` / `GetCoord` | `set_coord` / `set_coord_timed` / `get_coord` | Supported, including timed easing |
 | `SetScale` / `GetScale` | `set_scale` / `set_scale_timed` / `get_scale` | Supported, including timed easing |
 | `SetRot` / `GetRot` | `set_rot` / `set_rot_timed` / `get_rot` | Supported; radians, same as the runtime/reference player |
-| `SetColor` / `GetColor` | `set_color` / `get_color` | State only; `frameCount > 0` is rejected because the runtime does not interpolate it |
-| `SetGrayscale` / `Get…` | `set_grayscale` / `get_grayscale` | State only; `frameCount > 0` is rejected |
+| `SetColor` / `GetColor` | `set_color` / `set_color_timed` / `get_color` | Supported, including native timed easing |
+| `SetGrayscale` / `Get…` | `set_grayscale` / `set_grayscale_timed` / `get_grayscale` | Supported, including native timed easing |
 | `Clone` / `AssignState` | — | Unsupported |
 | `AddRef` / `Release` / `RefCount` | Rust ownership | Not applicable |
 
@@ -86,6 +93,13 @@ stable. Use `set_view` for explicit framing.
 call: it applies the values immediately and rebuilds the scene once instead of
 once per variable.
 
+`EmotePlayer::apply_yuris_emote(&YurisEmote, time_ms)` is the adapter handoff.
+It passes each recorded numeric parameter through by name as a PSB variable
+(`SetVariable`-equivalent; the ERIS corpus uses `BUST`/`HAIR`/`PARTS`/`SMOOTH`),
+converts `time_ms` with the official `× 0.06` factor, plays string parameters
+that name a timeline, and reports parameters the model does not expose instead
+of coercing them into an unrelated official setter.
+
 ## Timelines
 
 | Official | `yu-emote` | Status |
@@ -109,10 +123,12 @@ once per variable.
 | `Skip` | `skip` | Supported |
 | `Pass` / `Progress` | `pass` / `progress` | Supported; `progress` takes 1/60-second ticks |
 | `IsModified` | `is_modified` / `clear_modified` | Supported |
-| `Render` | `render` → `GpuFrame` | Returns a `TextureView` over a cached `Rgba8Unorm` target; the host composites it. `render_cpu` is the deterministic CPU oracle |
+| `Render` | `render` → `GpuFrame` | Executes Serica's `GpuFramePlan` on the host device and returns a `TextureView` over an `Rgba8Unorm` target. `GpuStats::native` says whether the native path ran; unsupported blend/spatial plans fall back to the CPU compositor + upload. `render_cpu` stays the deterministic CPU oracle |
 | `SetOuterForce` / `GetOuterForce` | `set_outer_force` / `get_outer_force` | Supported |
 | `StartWind` / `StopWind` | `start_wind` / `stop_wind` | Supported |
 | `SetOuterRot` / `GetOuterRot` | `set_outer_rot` / `get_outer_rot` | Supported |
+| `SetBlinkEnabled` / `GetBlinkEnabled` | `set_blink_enabled` / `blink_enabled` | Supported |
+| `GetSuitableClearColor` | `suitable_clear_color` | Supported (`0xRRGGBBAA`) |
 
 ## Stereovision and character profile
 
@@ -164,7 +180,7 @@ maps:
 | Script input | Player call |
 |---|---|
 | `ID` | host player-map key / layer association |
-| `VAR`, `VAR2`, `VARNUM`, `TIME` | `set_variable_timed(var, var2, time_ms * 0.06, 0.0)?`; `VARNUM` is a batch; use `set_variables` when `TIME == 0` |
+| `VAR`, `VAR2`, `VARNUM`, `TIME` | resolve `VAR` to the label and `VAR2`/`VARNUM` to its value(s), record with `YurisEmote::apply_emote`, then call `apply_yuris_emote(&state, time_ms)`; that helper converts `TIME` and writes the matching PSB variable |
 | `LABEL`, `PLAY=1` | `play_timeline(label, 0)?` (normal play) |
 | `LABEL`, `PLAY=2` | additive play; tentatively `play_timeline(label, PARALLEL_DIFFERENCE.flags)` — verify against the oracle |
 | `LABEL`, `STOP=1` | `stop_timeline(label)?` |
@@ -195,12 +211,17 @@ Do not hard-code parameter slot numbers; names are the stable surface.
 
 These are tracked, not guessed:
 
-- Timed `SetColor`/`SetGrayscale` (the runtime stores a single value).
-- `SetSmoothing` and `SetMeshDivisionRatio` are stored but not consumed by the
-  scene builder or renderer.
-- Timed `SetCoord`/`SetScale`/`SetRot` are implemented as facade tweens; the
-  native player transition queue/`SetQueuing` interaction for those three is
-  not evidenced.
+- `SetSmoothing` is stored but has no effect on already-loaded Serica atlases.
+- `SetMeshDivisionRatio` feeds the compositor's sprite grid; per-layer authored
+  grid overrides still win where the PSB provides them.
+- The native wgpu executor currently handles normal alpha compositing, alpha
+  masks, tint, gain, grayscale and opacity. Other blend modes and mosaic/blur
+  spatial passes still use the CPU compositor (reported via `GpuStats::native`).
+- GPU rasterization uses its own top-left edge rule, so mask/geometry edges can
+  differ from the CPU oracle by one pixel; the body of the image matches.
+- Timed `SetCoord`/`SetScale`/`SetRot`/`SetColor`/`SetGrayscale` now use
+  Serica's native transition state; the official transition queue interaction
+  with `SetQueuing` remains only partially evidenced.
 - Stencil mask mode, pixelate, outer-stencil reference counting, type-4
   particles and type-10 feedback history (renderer work).
 - D3D9 shader-model/mipmap/alpha-op selection.

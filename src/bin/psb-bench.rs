@@ -1,213 +1,17 @@
-//! Benchmark the runtime + draw plan + software rasterizer.
+//! `psb-bench`: frame-time benchmark for the CPU compositor and the host
+//! upload path.
 //!
 //! ```text
-//! psb-bench <model.psb> [--key HEX] [--motion NAME] [--timeline NAME]
-//!           [--canvas WxH] [--frames N] [--warmup N] [--loop] [--no-loop]
-//!           [--threads N] [--view SCALE,X,Y]
+//! psb-bench <model.psb> [--key HEX] [--canvas WxH] [--frames N]
+//!           [--timeline NAME] [--gpu] [--readback]
 //! ```
-//!
-//! Reports mean/p50/p95/min/max milliseconds for tick, plan and raster, plus
-//! the implied frames per second. No PNG encoding is included.
 
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use yu_emote::{Emote, TimelinePlayMode, soft};
-
-fn main() {
-    if let Err(error) = run() {
-        eprintln!("{error}");
-        std::process::exit(1);
-    }
-}
-
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
-    let Some(path) = args.next() else {
-        eprintln!(
-            "usage: psb-bench <model.psb> [--key HEX] [--motion NAME] [--timeline NAME] \
-             [--canvas WxH] [--frames N] [--warmup N] [--no-loop] \
-             [--threads N] [--view SCALE,X,Y]"
-        );
-        return Ok(());
-    };
-    let mut key = None;
-    let mut motion = None;
-    let mut timeline = None;
-    let mut canvas = [800u32, 600u32];
-    let mut frames = 120usize;
-    let mut warmup = 5usize;
-    let mut looping = true;
-    let mut threads = 0usize;
-    let mut view: Option<soft::ViewTransform> = None;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--key" => key = Some(parse_key(&need(&mut args, "--key")?)?),
-            "--motion" => motion = Some(need(&mut args, "--motion")?),
-            "--timeline" => timeline = Some(need(&mut args, "--timeline")?),
-            "--frames" => frames = parse_num::<usize>(&need(&mut args, "--frames")?)?,
-            "--warmup" => warmup = parse_num::<usize>(&need(&mut args, "--warmup")?)?,
-            "--threads" => threads = parse_num::<usize>(&need(&mut args, "--threads")?)?,
-            "--no-loop" => looping = false,
-            "--canvas" => canvas = parse_canvas(&need(&mut args, "--canvas")?)?,
-            "--view" => {
-                let raw = need(&mut args, "--view")?;
-                let parts: Vec<_> = raw.split(',').collect();
-                if parts.len() != 3 {
-                    return Err(format!("--view needs SCALE,X,Y, got `{raw}`").into());
-                }
-                view = Some(soft::ViewTransform {
-                    scale: parse_num(parts[0])?,
-                    rotation: 0.0,
-                    offset: [parse_num(parts[1])?, parse_num(parts[2])?],
-                });
-            }
-            other => return Err(format!("unknown argument `{other}`").into()),
-        }
-    }
-
-    let load_start = Instant::now();
-    let mut emote = Emote::load(&path, key, motion.as_deref())?;
-    let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
-    let texture_start = Instant::now();
-    let textures = emote.textures()?;
-    let texture_ms = texture_start.elapsed().as_secs_f64() * 1000.0;
-    soft::set_thread_count(threads);
-    let texture_pixels: usize = textures.values().map(|t| t.pixel_count()).sum();
-
-    if let Some(name) = timeline.as_deref() {
-        let mode = if looping {
-            TimelinePlayMode::LOOP
-        } else {
-            TimelinePlayMode::ONCE
-        };
-        emote.play_timeline(name, mode)?;
-        if looping {
-            if let Some(begin) = emote.runtime.timeline_loop_begin(name) {
-                emote.runtime.set_timeline_time(name, begin)?;
-            }
-            if let (Some(begin), Some(end)) = (
-                emote.runtime.timeline_loop_begin(name),
-                emote.runtime.timeline_loop_end(name),
-            ) {
-                let ticks = (end - begin).max(0.0);
-                let mut remaining = ticks;
-                while remaining > 0.0 {
-                    let step = remaining.min(1.0);
-                    emote.advance_ticks(step)?;
-                    remaining -= step;
-                }
-            }
-        }
-    }
-
-    let view = view.unwrap_or_else(|| soft::ViewTransform::fit(&emote.plan(canvas), 20.0));
-
-    let mut tick_times = Vec::with_capacity(frames);
-    let mut plan_times = Vec::with_capacity(frames);
-    let mut raster_times = Vec::with_capacity(frames);
-    let mut total_times = Vec::with_capacity(frames);
-    let mut covered = 0usize;
-    let mut triangles = 0usize;
-
-    for index in 0..warmup + frames {
-        let total_start = Instant::now();
-
-        let tick_start = Instant::now();
-        emote.advance_ticks(1.0)?;
-        let tick = tick_start.elapsed();
-
-        let plan_start = Instant::now();
-        let plan = emote.plan(canvas);
-        let plan_elapsed = plan_start.elapsed();
-
-        let raster_start = Instant::now();
-        let (image, stats) = soft::render_with_textures(&plan, &textures, view)?;
-        let raster = raster_start.elapsed();
-
-        let total = total_start.elapsed();
-        if index >= warmup {
-            tick_times.push(tick);
-            plan_times.push(plan_elapsed);
-            raster_times.push(raster);
-            total_times.push(total);
-            covered = image.covered_pixels();
-            triangles = stats.triangles;
-        }
-    }
-
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "model": path,
-            "canvas": canvas,
-            "frames": frames,
-            "warmup": warmup,
-            "threads": soft::effective_threads(canvas[0], canvas[1]),
-            "threads_setting": soft::thread_count(),
-            "load_ms": round(load_ms),
-            "texture_decode_ms": round(texture_ms),
-            "texture_pixels": texture_pixels,
-            "view": { "scale": view.scale, "offset": view.offset },
-            "covered_pixels": covered,
-            "triangles": triangles,
-            "tick_ms": summary(&mut tick_times),
-            "plan_ms": summary(&mut plan_times),
-            "raster_ms": summary(&mut raster_times),
-            "total_ms": summary(&mut total_times),
-            "fps": {
-                "mean": round(1000.0 / mean(&total_times)),
-                "p95_frame": round(1000.0 / percentile(&total_times, 0.95)),
-            },
-            "budget_60fps": {
-                "mean_ok": mean(&total_times) <= 16.667,
-                "p95_ok": percentile(&total_times, 0.95) <= 16.667,
-            },
-        }))?
-    );
-    Ok(())
-}
-
-fn summary(times: &mut [Duration]) -> serde_json::Value {
-    times.sort_unstable();
-    json!({
-        "mean": round(mean(times)),
-        "p50": round(percentile(times, 0.50)),
-        "p95": round(percentile(times, 0.95)),
-        "min": round(times.first().map_or(0.0, |t| t.as_secs_f64() * 1000.0)),
-        "max": round(times.last().map_or(0.0, |t| t.as_secs_f64() * 1000.0)),
-    })
-}
-
-fn mean(times: &[Duration]) -> f64 {
-    if times.is_empty() {
-        return 0.0;
-    }
-    times.iter().map(|t| t.as_secs_f64() * 1000.0).sum::<f64>() / times.len() as f64
-}
-
-fn percentile(times: &[Duration], p: f64) -> f64 {
-    if times.is_empty() {
-        return 0.0;
-    }
-    let index = ((times.len() as f64 - 1.0) * p).round() as usize;
-    times[index].as_secs_f64() * 1000.0
-}
-
-fn round(value: f64) -> f64 {
-    (value * 100.0).round() / 100.0
-}
-
-fn parse_canvas(raw: &str) -> Result<[u32; 2], String> {
-    let (w, h) = raw
-        .split_once(['x', 'X', ','])
-        .ok_or_else(|| format!("--canvas needs WxH, got `{raw}`"))?;
-    Ok([parse_num::<u32>(w)?.max(1), parse_num::<u32>(h)?.max(1)])
-}
-
-fn need(args: &mut impl Iterator<Item = String>, option: &str) -> Result<String, String> {
-    args.next().ok_or_else(|| format!("{option} needs a value"))
-}
+use yu_emote::Emote;
+use yu_emote::player::{EmoteDevice, EmoteDeviceOptions, EmotePlayer, EmotePlayerOptions};
 
 fn parse_key(raw: &str) -> Result<u32, String> {
     let trimmed = raw.trim();
@@ -217,14 +21,225 @@ fn parse_key(raw: &str) -> Result<u32, String> {
     {
         u32::from_str_radix(hex, 16).map_err(|_| format!("invalid key `{raw}`"))
     } else {
-        trimmed
-            .parse::<u32>()
-            .map_err(|_| format!("invalid key `{raw}`"))
+        trimmed.parse().map_err(|_| format!("invalid key `{raw}`"))
     }
 }
 
-fn parse_num<T: std::str::FromStr>(raw: &str) -> Result<T, String> {
-    raw.trim()
-        .parse::<T>()
-        .map_err(|_| format!("invalid number `{raw}`"))
+struct Timings {
+    samples: Vec<f64>,
+}
+
+impl Timings {
+    fn new(capacity: usize) -> Self {
+        Self {
+            samples: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn push(&mut self, elapsed: Duration) {
+        self.samples.push(elapsed.as_secs_f64() * 1000.0);
+    }
+
+    fn summary(&self) -> serde_json::Value {
+        let mut sorted = self.samples.clone();
+        sorted.sort_by(f64::total_cmp);
+        let mean = if sorted.is_empty() {
+            0.0
+        } else {
+            sorted.iter().sum::<f64>() / sorted.len() as f64
+        };
+        json!({
+            "frames": sorted.len(),
+            "mean_ms": mean,
+            "min_ms": sorted.first().copied().unwrap_or(0.0),
+            "p50_ms": sorted.get(sorted.len() / 2).copied().unwrap_or(0.0),
+            "max_ms": sorted.last().copied().unwrap_or(0.0),
+            "fps": if mean > 0.0 { 1000.0 / mean } else { 0.0 },
+        })
+    }
+}
+
+fn play_first(player: &mut EmotePlayer, timeline: Option<&str>) {
+    let label = timeline
+        .map(str::to_owned)
+        .or_else(|| player.main_timeline_label_at(0));
+    if let Some(label) = label {
+        let _ = player.play_timeline_looping(&label, true);
+    }
+}
+
+fn bench_cpu(
+    bytes: &[u8],
+    key: Option<u32>,
+    canvas: [u32; 2],
+    frames: usize,
+    timeline: Option<&str>,
+) -> Result<(serde_json::Value, usize), Box<dyn std::error::Error>> {
+    let mut player = EmotePlayer::from_bytes(
+        bytes,
+        key,
+        None,
+        EmotePlayerOptions {
+            canvas,
+            ..EmotePlayerOptions::default()
+        },
+    )?;
+    play_first(&mut player, timeline);
+    for _ in 0..5 {
+        player.progress(1.0)?;
+        player.render_cpu()?;
+    }
+    let mut full = Timings::new(frames);
+    let mut render = Timings::new(frames);
+    let mut covered = 0;
+    for _ in 0..frames {
+        let start = Instant::now();
+        player.progress(1.0)?;
+        let render_start = Instant::now();
+        let (image, _stats) = player.render_cpu()?;
+        render.push(render_start.elapsed());
+        full.push(start.elapsed());
+        covered = image.rgba8.chunks_exact(4).filter(|p| p[3] != 0).count();
+    }
+    Ok((
+        json!({
+            "full_frame": full.summary(),
+            "render_only": render.summary(),
+            "covered": covered,
+        }),
+        covered,
+    ))
+}
+
+fn bench_gpu(
+    bytes: &[u8],
+    key: Option<u32>,
+    canvas: [u32; 2],
+    frames: usize,
+    timeline: Option<&str>,
+    readback: bool,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let (device, info) = EmoteDevice::headless(EmoteDeviceOptions {
+        screen: canvas,
+        ..EmoteDeviceOptions::default()
+    })?;
+    let emote = Emote::from_bytes(bytes, key)?;
+    let mut player = device.create_player_from_emote_with_options(
+        emote,
+        EmotePlayerOptions {
+            canvas,
+            ..EmotePlayerOptions::default()
+        },
+    )?;
+    play_first(&mut player, timeline);
+    for _ in 0..5 {
+        player.progress(1.0)?;
+        let _ = player.render()?;
+    }
+    let mut full = Timings::new(frames);
+    let mut progress = Timings::new(frames);
+    let mut read = Timings::new(frames);
+    let mut last_stats = None;
+    for _ in 0..frames {
+        let start = Instant::now();
+        let progress_start = Instant::now();
+        player.progress(1.0)?;
+        progress.push(progress_start.elapsed());
+        let frame = player.render()?;
+        last_stats = Some(frame.stats);
+        full.push(start.elapsed());
+        if readback {
+            let read_start = Instant::now();
+            let _ = player.read_frame(&frame)?;
+            read.push(read_start.elapsed());
+        }
+    }
+    let mut plan_only = Timings::new(frames);
+    for _ in 0..frames {
+        player.progress(1.0)?;
+        let start = Instant::now();
+        let plan = player.emote().player().prepare_plan(canvas[0], canvas[1])?;
+        std::hint::black_box(plan.mesh_count());
+        plan_only.push(start.elapsed());
+    }
+    Ok(json!({
+        "adapter": info.name,
+        "backend": format!("{:?}", info.backend),
+        "upload_frame": full.summary(),
+        "progress": progress.summary(),
+        "stats": last_stats,
+        "readback": readback.then(|| read.summary()),
+        "plan_only": plan_only.summary(),
+    }))
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    let Some(path) = args.next() else {
+        eprintln!(
+            "usage: psb-bench <model.psb> [--key HEX] [--canvas WxH] [--frames N] \
+             [--timeline NAME] [--gpu] [--readback]"
+        );
+        return Ok(());
+    };
+    let mut key = None;
+    let mut canvas = [800u32, 1080u32];
+    let mut frames = 120usize;
+    let mut timeline = None;
+    let mut gpu = false;
+    let mut readback = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--key" => key = Some(parse_key(&args.next().ok_or("--key needs a value")?)?),
+            "--canvas" => {
+                let spec = args.next().ok_or("--canvas needs WxH")?;
+                let (width, height) = spec.split_once('x').ok_or("--canvas needs WxH")?;
+                canvas = [width.parse::<u32>()?.max(1), height.parse::<u32>()?.max(1)];
+            }
+            "--frames" => frames = args.next().ok_or("--frames needs a value")?.parse()?,
+            "--timeline" => timeline = Some(args.next().ok_or("--timeline needs a value")?),
+            "--gpu" => gpu = true,
+            "--readback" => readback = true,
+            other => return Err(format!("unknown argument `{other}`").into()),
+        }
+    }
+    if frames == 0 {
+        return Err("--frames must be positive".into());
+    }
+
+    let bytes = std::fs::read(&path)?;
+    let load_start = Instant::now();
+    let (cpu, covered) = bench_cpu(&bytes, key, canvas, frames, timeline.as_deref())?;
+    let cpu_total = load_start.elapsed();
+    let gpu = if gpu {
+        let start = Instant::now();
+        let value = bench_gpu(&bytes, key, canvas, frames, timeline.as_deref(), readback)?;
+        Some((value, start.elapsed()))
+    } else {
+        None
+    };
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "canvas": canvas,
+            "frames": frames,
+            "covered": covered,
+            "cpu": cpu,
+            "cpu_wall_ms": cpu_total.as_secs_f64() * 1000.0,
+            "gpu": gpu.as_ref().map(|(value, _)| value),
+            "gpu_wall_ms": gpu.as_ref().map(|(_, wall)| wall.as_secs_f64() * 1000.0),
+        }))?
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
 }

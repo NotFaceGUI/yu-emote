@@ -1,5 +1,37 @@
 # yu-emote architecture
 
+> **Migration note (2026-12):** the animation core is now the vendored Serica
+> C++17 runtime (`vendor/serica`, GPL-3.0-or-later). The previous `eluna`
+> runtime and the `plan`/`soft`/`gpu` renderers have been removed. This document
+> is retained for the audit trail; current API/architecture notes are in
+> `README.md` and `vendor/serica/PROVENANCE.md`.
+
+## Current rendering path (2026-12)
+
+```text
+Serica Player (vendor/serica)
+  └─ EmoteSurfaceProducer::frame_plan() -> GpuFramePlan
+        meshes (vertices, atlas rect, gain, clips), ordered mask/color ops
+              │
+              ▼
+crates/serica-sys::Plan          owned native snapshot + atlas RGBA
+              │
+              ▼
+src/gpu_native.rs                wgpu executor on the host device
+  atlas cache, persistent mesh buffers/uniforms, R8 mask passes,
+  premultiplied color pass, final unpremultiply into Rgba8Unorm
+              │
+              ▼
+EmotePlayer::render() -> GpuFrame { TextureView, GpuStats }
+```
+
+The first native executor covers the ordinary character profile: normal
+alpha compositing, alpha-coverage masks, per-vertex tint, gain, grayscale and
+opacity. If a plan contains another blend mode or a mosaic/blur pass, the frame
+is rendered by Serica's CPU compositor instead and `GpuStats::native` is
+`false`. On MSVC the CPU compositor is serial and much slower, so the native
+path is the real-time path for the kernel.
+
 ## Goals
 
 - Faithful, deterministic E-mote runtime for YU-RIS: PSB model data,
@@ -166,8 +198,11 @@ stack.
 
 ## Licensing
 
-The project as a whole is MIT OR Apache-2.0. `vendor/eluna` is MPL-2.0 and is
-kept with its source, license and `PROVENANCE.md`. `src/plan.rs`,
-`src/soft.rs` and `src/texture.rs` adapt renderer math from `eluna_player`
-(MIT OR Apache-2.0); see `NOTICE`. FreeMote (CC BY-NC-SA) and NekoWebShow
-(AGPL-3.0) / KrKr2-Next (GPL-3.0) are references only, not dependencies.
+The combined project is **GPL-3.0-or-later** because it statically links the
+vendored Serica core (`vendor/serica`, GPL-3.0-or-later). `vendor/eluna` has
+been removed; `src/key_search.rs` ports its MPL-2.0 PSB key-search structure and
+is distributed within this GPL work. FreeMote (CC BY-NC-SA) and NekoWebShow
+(AGPL-3.0) / KrKr2-Next (GPL-3.0) are references only, not dependencies. See
+`NOTICE`, `LICENSE-GPL-3.0` and `vendor/serica/PROVENANCE.md`. The paragraphs
+above this section describe the pre-Serica implementation and are retained as
+an audit trail.

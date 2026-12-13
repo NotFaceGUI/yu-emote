@@ -1,158 +1,103 @@
-//! YU-RIS-facing runtime loader.
+//! Model + playback facade over the vendored Serica runtime.
 //!
-//! The player itself is `eluna::sdk::EmoteRuntime` (vendored under
-//! `vendor/eluna`). This module keeps the PSB document next to it so callers
-//! can read the root `spec`, screen metadata and embedded resources without
-//! re-parsing, and provides the small conveniences the CLI/demo tools need.
+//! The old `eluna`-backed loader is gone. [`Emote`] is the Serica-backed
+//! runtime; the raw container tooling (`psb-dump`/`psb-key-search`) is not
+//! restored yet and no longer gates the runtime.
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
+pub use crate::serica::{CpuFrame, SericaEmote as Emote};
 
-use eluna::sdk::EmoteRuntime;
-use eluna::{EmoteLoadOptions, EmoteStaticScene};
+/// Native runtime tick rate (1/60 s), matching the official player.
+pub const EMOTE_TICKS_PER_SECOND: f32 = 60.0;
 
-use crate::error::EmoteError;
-use crate::plan::RenderPlan;
-use crate::psb::PsbDocument;
-use crate::texture::{DecodedTexture, decode_runtime_textures};
+/// Timeline playback flags and looping preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimelinePlayMode {
+    /// Serica/official playback flags (bit 0 multi-play, bit 1 differential,
+    /// bit 2 skip instant tracks).
+    pub flags: u32,
+    /// Restart a non-looping clip when it ends.
+    pub looping: bool,
+}
 
-pub use eluna::sdk::{EmoteHideOptions, EmoteNewOptions, EmoteShowOptions, EmoteTransOptions};
-pub use eluna::{
-    EMOTE_TICKS_PER_SECOND, ElunaPlayer, EmoteDrawPass, EmoteMeshPatch, EmoteStaticSprite,
-    EmoteTransformMode, TimelinePlayMode,
-};
+impl TimelinePlayMode {
+    /// Play once and replace existing timelines.
+    pub const ONCE: Self = Self {
+        flags: 0,
+        looping: false,
+    };
+    /// Play once and restart when it reaches the end.
+    pub const LOOP: Self = Self {
+        flags: 0,
+        looping: true,
+    };
+    /// Multi-play, non-differential.
+    pub const PARALLEL: Self = Self {
+        flags: 1 << 0,
+        looping: false,
+    };
+    /// Differential playback.
+    pub const DIFFERENCE: Self = Self {
+        flags: 1 << 1,
+        looping: false,
+    };
+    /// Multi-play differential.
+    pub const PARALLEL_DIFFERENCE: Self = Self {
+        flags: (1 << 0) | (1 << 1),
+        looping: false,
+    };
 
-/// A loaded E-mote model: normalized PSB plus the `eluna` playback runtime.
-pub struct Emote {
-    /// Playback/evaluation runtime.
-    pub runtime: EmoteRuntime,
-    /// Normalized PSB document (root tree, resources, `spec`).
-    pub document: PsbDocument,
+    /// Build a mode from raw `IEmotePlayer::PlayTimeline` flags. The caller
+    /// chooses looping separately; the flags themselves only carry the three
+    /// official playback bits.
+    pub const fn from_flags(flags: u32) -> Self {
+        Self {
+            flags,
+            looping: false,
+        }
+    }
+
+    /// Set the looping preference.
+    pub fn with_looping(mut self, looping: bool) -> Self {
+        self.looping = looping;
+        self
+    }
+
+    /// Whether the mode restarts at the end.
+    pub fn is_looping(self) -> bool {
+        self.looping
+    }
+
+    /// Whether difference playback was requested.
+    pub fn is_difference(self) -> bool {
+        self.flags & (1 << 1) != 0
+    }
+
+    /// Whether multi-play was requested.
+    pub fn is_parallel(self) -> bool {
+        self.flags & (1 << 0) != 0
+    }
 }
 
 impl Emote {
-    /// Load a PSB/MDF file with an optional per-game E-mote key.
-    pub fn load(
-        path: impl AsRef<Path>,
-        key: Option<u32>,
-        motion: Option<&str>,
-    ) -> Result<Self, EmoteError> {
-        Self::from_bytes(&fs::read(path)?, key, motion)
+    /// Start a timeline with explicit Serica flags and looping preference.
+    pub fn play_timeline_mode(
+        &mut self,
+        label: &str,
+        mode: TimelinePlayMode,
+    ) -> Result<(), crate::error::EmoteError> {
+        self.play_timeline_flags(label, mode.flags, mode.looping)
     }
 
-    /// Decode PSB bytes and start the runtime.
+    /// All motion labels exposed by the model.
     ///
-    /// The document is normalized/decrypted once; the runtime is then created
-    /// from those normalized bytes (no second decryption pass).
-    pub fn from_bytes(
-        bytes: &[u8],
-        key: Option<u32>,
-        motion: Option<&str>,
-    ) -> Result<Self, EmoteError> {
-        let document = PsbDocument::from_bytes(bytes, key)?;
-        let options = EmoteLoadOptions {
-            motion: motion.map(str::to_owned),
-            // The caller drives timeline playback explicitly; auto-starting
-            // would hide which timeline the host requested.
-            autoplay_timeline: false,
-            ..EmoteLoadOptions::default()
-        };
-        let runtime = EmoteRuntime::from_bytes(document.normalized(), options)?;
-        Ok(Self { runtime, document })
+    /// Serica's public model does not currently enumerate the motion tree; the
+    /// base motion is the one used for rendering.
+    pub fn motion_names(&self) -> Result<Vec<String>, crate::error::EmoteError> {
+        Ok(vec![self.base_motion()])
     }
 
-    /// Root `spec` string (`ems`, `common`, ...), if present.
-    pub fn spec(&self) -> Option<&str> {
-        crate::texture::spec_of(self.document.root())
-    }
-
-    /// Authored `screenSize`, if present.
-    pub fn screen_size(&self) -> Option<[f32; 2]> {
-        let screen = self
-            .document
-            .root()
-            .as_object()?
-            .iter()
-            .find(|(name, _)| name == "screenSize")
-            .map(|(_, value)| value)?;
-        Some([
-            screen.field_f32("width").unwrap_or(0.0),
-            screen.field_f32("height").unwrap_or(0.0),
-        ])
-    }
-
-    /// Current scene.
-    pub fn scene(&self) -> &EmoteStaticScene {
-        self.runtime.scene()
-    }
-
-    /// All motion names.
-    pub fn motion_names(&self) -> Result<Vec<String>, EmoteError> {
-        Ok(self.runtime.motion_names()?)
-    }
-
-    /// All timeline names.
-    pub fn timeline_names(&self) -> Vec<String> {
-        self.runtime
-            .timeline_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
-    }
-
-    /// Current variable values.
-    pub fn variables(&self) -> BTreeMap<String, f32> {
-        self.runtime.variable_values()
-    }
-
-    /// Apply immediate variable writes and rebuild the scene once.
-    ///
-    /// `set_variable` only changes the transition target; the renderer needs
-    /// the evaluated value now, so use the immediate path. The inner player
-    /// applies each value immediately; the scene is rebuilt after the whole
-    /// batch instead of once per variable.
-    pub fn set_variables(&mut self, values: &BTreeMap<String, f64>) -> Result<(), EmoteError> {
-        if values.is_empty() {
-            return Ok(());
-        }
-        for (name, value) in values {
-            self.runtime
-                .inner_player_mut()
-                .set_variable_immediate(name, *value as f32);
-        }
-        self.runtime.rebuild_scene()?;
-        Ok(())
-    }
-
-    /// Start a timeline.
-    pub fn play_timeline(&mut self, name: &str, mode: TimelinePlayMode) -> Result<(), EmoteError> {
-        if !self.runtime.timeline_names().contains(&name) {
-            return Err(EmoteError::UnknownTimeline(name.to_owned()));
-        }
-        self.runtime.play_timeline(name, mode)?;
-        Ok(())
-    }
-
-    /// Advance by seconds at the native 60 Hz tick rate.
-    pub fn advance_seconds(&mut self, seconds: f32) -> Result<(), EmoteError> {
-        self.runtime.progress_seconds(seconds)?;
-        Ok(())
-    }
-
-    /// Advance by native ticks.
-    pub fn advance_ticks(&mut self, ticks: f32) -> Result<(), EmoteError> {
-        self.runtime.progress_ticks(ticks)?;
-        Ok(())
-    }
-
-    /// Decode every texture page of the model.
-    pub fn textures(&self) -> Result<BTreeMap<u32, DecodedTexture>, EmoteError> {
-        decode_runtime_textures(&self.runtime, self.spec())
-    }
-
-    /// Build a draw plan for the current scene.
-    pub fn plan(&self, canvas: [u32; 2]) -> RenderPlan {
-        RenderPlan::from_scene(self.runtime.scene(), canvas)
+    /// Authored screen size, if present.
+    pub fn screen_size_opt(&self) -> Option<[f32; 2]> {
+        Some(self.screen_size())
     }
 }

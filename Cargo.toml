@@ -3,8 +3,8 @@ name = "yu-emote"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-license = "MIT OR Apache-2.0"
-description = "E-mote (PSB/EMT) runtime and YU-RIS adapter built on the vendored eluna runtime"
+license = "GPL-3.0-or-later"
+description = "E-mote (PSB/EMT) runtime and YU-RIS adapter built on the vendored Serica runtime"
 repository = "https://github.com/NotFaceGUI/yu-emote"
 readme = "README.md"
 keywords = ["e-mote", "psb", "emt", "yu-ris", "wgpu"]
@@ -15,9 +15,7 @@ name = "yu_emote"
 path = "src/lib.rs"
 
 [dependencies]
-bytemuck = { version = "1.25", features = ["derive"] }
-winit = "0.30"
-eluna = { package = "eluna_rs", path = "vendor/eluna" }
+serica-sys = { path = "crates/serica-sys" }
 png = "0.17"
 pollster = "0.4"
 serde = { version = "1", features = ["derive"] }
@@ -30,14 +28,6 @@ name = "psb-info"
 path = "src/bin/psb-info.rs"
 
 [[bin]]
-name = "psb-dump"
-path = "src/bin/psb-dump.rs"
-
-[[bin]]
-name = "psb-key-search"
-path = "src/bin/psb-key-search.rs"
-
-[[bin]]
 name = "psb-render"
 path = "src/bin/psb-render.rs"
 
@@ -46,20 +36,20 @@ name = "psb-player"
 path = "src/bin/psb-player.rs"
 
 [[bin]]
-name = "psb-anim"
-path = "src/bin/psb-anim.rs"
-
-[[bin]]
 name = "psb-bench"
 path = "src/bin/psb-bench.rs"
 
 [[bin]]
-name = "psb-gpu"
-path = "src/bin/psb-gpu.rs"
+name = "psb-plan"
+path = "src/bin/psb-plan.rs"
+
+[[bin]]
+name = "psb-key-search"
+path = "src/bin/psb-key-search.rs"
 
 [profile.release]
 lto = "thin"
 
-[[bin]]
-name = "psb-window"
-path = "src/bin/psb-window.rs"
+[workspace]
+members = ["crates/serica-sys"]
+resolver = "3"

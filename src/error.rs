@@ -11,17 +11,9 @@ pub enum EmoteError {
     #[error("I/O: {0}")]
     Io(#[from] io::Error),
 
-    /// The PSB container could not be decoded.
-    #[error("PSB: {0}")]
-    Psb(#[from] eluna::PsbError),
-
-    /// The E-mote schema in the PSB tree could not be interpreted.
-    #[error("E-mote schema: {0}")]
-    Schema(#[from] eluna::EmoteSchemaError),
-
-    /// The runtime rejected a control call.
-    #[error("E-mote runtime: {0}")]
-    Runtime(#[from] eluna::EmoteRuntimeError),
+    /// The Serica core rejected a call.
+    #[error("Serica: {0}")]
+    Serica(#[from] serica_sys::Error),
 
     /// A model does not contain the requested motion.
     #[error("unknown motion `{0}`")]
@@ -87,6 +79,10 @@ pub enum EmoteError {
     /// An `EMOTEINFO` field has no evidence-backed semantics yet.
     #[error("unsupported EMOTEINFO field `{0}`")]
     UnsupportedInfo(String),
+
+    /// A command addressed a player/layer that is not registered.
+    #[error("unknown E-mote player `{0}`")]
+    UnknownPlayer(String),
 
     /// An official SDK method exists but is not implemented by this backend.
     #[error("unsupported official API feature: {0}")]
