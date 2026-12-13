@@ -3,9 +3,9 @@
 This directory contains the C++17 E-mote runtime `Serica` copied from upstream.
 
 - Upstream: <https://github.com/PorisRora/Serica>
-- Commit: `8451c52a774d1b23002aa8bb65726556e39cd205`
+- Commit: `cfa8d385816a5d7083efbc37df7ed28a72539298` (v0.1.1)
 - License: GNU General Public License v3.0 or later (see `LICENSE`)
-- CMake project: `Serica` 0.1.0 (`Serica::Motion`, optional `Serica::Gles`)
+- CMake project: `Serica` 0.1.1 (`Serica::Motion`, optional `Serica::Gles`)
 
 ## Why it is vendored
 
@@ -43,7 +43,19 @@ Only these changes are applied to the vendored source:
    an external renderer (the host's wgpu device) can draw the native plan
    without the CPU compositor. The plan pins its model and atlases; no pixel
    data is copied. A hidden player yields an empty plan with a transparent
-   clear. This is additive: the default implementation returns `nullopt`.
+   clear. This is additive: the default implementation returns `nullptr`.
+   The plan is returned through a shared owner so the producer can cache an
+   unchanged pose without copying the mesh buffers.
+
+5. `src/psb_player.cpp`, `src/psb_compositor.cpp`,
+   `src/psb_compositor.hpp`, `src/psb_physics.cpp`, `src/psb_physics.hpp`:
+   performance-only changes. Physics asks the player for the sorted labels its
+   bindings actually read; `PointPath` compiles the immutable set of motion
+   layers that can lead to those labels, so the per-frame point-only scene
+   traversal prunes unrelated branches. PointShapes and GpuFramePlan are
+   cached for an unchanged pose, and the point-only sprite path skips work
+   whose result is discarded. Rendering output is unchanged; parity was checked
+   on PSB v4 samples.
 
 Any further change must be recorded here. The complete GPL text is in
 `LICENSE`; `yu-emote` as a whole is distributed under GPL-3.0-or-later while
@@ -52,7 +64,7 @@ these vendored files remain under their original GPL grant.
 ## Updating
 
 The copy was made from the pinned upstream commit without `.git`.
-To update, copy the new upstream tree over this directory, re-apply the three
+To update, copy the new upstream tree over this directory, re-apply the local
 patches above, and update this file. If the tree is later converted to a git
 subtree, use `git subtree pull --prefix vendor/serica <remote> <commit>` and
 record the new commit here.

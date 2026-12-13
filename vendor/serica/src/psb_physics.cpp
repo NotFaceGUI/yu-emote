@@ -255,6 +255,14 @@ Physics& Physics::operator=(const Physics& other) {
 }
 bool Physics::empty() const noexcept { return impl_->controls.empty(); }
 const PhysicsValues& Physics::variables() const noexcept { return impl_->output; }
+std::vector<std::string> Physics::point_labels() const {
+    std::vector<std::string> labels;
+    labels.reserve(impl_->bindings.size());
+    for (const auto& binding : impl_->bindings) labels.push_back(binding.point);
+    std::sort(labels.begin(), labels.end());
+    labels.erase(std::unique(labels.begin(), labels.end()), labels.end());
+    return labels;
+}
 void Physics::reset() {
     PhysicsValues zero;
     for (const auto& binding : impl_->bindings) {

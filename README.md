@@ -116,7 +116,7 @@ This project is **not clean-room**. The combined work is
 **GPL-3.0-or-later** because it embeds Serica.
 
 - [`Serica`](https://github.com/PorisRora/Serica) — vendored at commit
-  `8451c52a774d1b23002aa8bb65726556e39cd205`, GPL-3.0-or-later. See
+  `cfa8d385816a5d7083efbc37df7ed28a72539298`, GPL-3.0-or-later. See
   `vendor/serica/LICENSE` and `vendor/serica/PROVENANCE.md`.
 - [`FreeMote`](https://github.com/UlyssesWu/FreeMote) (CC BY-NC-SA 4.0) —
   format facts and visual oracle only; no code incorporated.

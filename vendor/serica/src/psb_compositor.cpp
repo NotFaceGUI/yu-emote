@@ -697,8 +697,11 @@ std::array<float, 2> project_coordinate_path(const CoordinatePath& path, float t
 }
 class Scene {
 public:
-    Scene(const PsbModel& m, const Pose& p, PointShapes* points = nullptr)
-        : model(m), pose(p), points(points) {}
+    Scene(const PsbModel& m, const Pose& p, PointShapes* points = nullptr,
+          const std::vector<std::string>* wanted_points = nullptr,
+          const PointPath* point_path = nullptr)
+        : model(m), pose(p), points(points), wanted_points(wanted_points),
+          point_path(point_path) {}
     void build() {
         const auto& primary = model.primary_archive();
         visit_motion(nullptr, primary.base_chara, primary.base_motion, {}, 0, 0, nullptr,pose.color);
@@ -709,7 +712,9 @@ private:
         const auto ref = find_motion(model, owner, chara, name);
         const auto* m = ref.value;
         if (!m)
-            throw PsbError(PsbErrorCode::invalid, "unresolved E-mote child motion");
+            throw PsbError(PsbErrorCode::invalid,
+                           ("unresolved E-mote child motion: " + std::string(chara) + "/" +
+                            std::string(name)).c_str());
         const auto* layers = m->find("layer");
         if (!layers || layers->kind != Kind::array)
             throw PsbError(PsbErrorCode::invalid, "missing E-mote motion layers");
@@ -792,6 +797,8 @@ private:
     const PsbModel& model;
     const Pose& pose;
     PointShapes* points;
+    const std::vector<std::string>* wanted_points = nullptr;
+    const PointPath* point_path = nullptr;
     std::deque<Deformer> deformers;
     std::deque<MeshSync> mesh_sync;
     unsigned visits = 0;
@@ -939,8 +946,8 @@ private:
     }
     void collect_sprite(const PsbModel& archive, const PsbValue& layer, const Sample& pair,
                         const FrameFields& a,const FrameFields& b,const std::array<float,4>& tint,
-                        std::string_view src, std::string_view icon, Transform& t, LayerMesh& mesh_layer) {
-        const auto mesh_type = number(layer.find("meshTransform"));
+                        std::string_view src, std::string_view icon, Transform& t, LayerMesh& mesh_layer,
+                        double mesh_type) {
         const bool mesh_transform = mesh_type != 0;
         const auto* sync_mask = layer.find("meshSyncChildMask");
         const auto flags = sync_mask && sync_mask->kind == Kind::integer
@@ -1047,6 +1054,8 @@ private:
                Scope& scope, const LayerMesh* parent) {
         if (depth > 96 || ++visits > 65536)
             throw PsbError(PsbErrorCode::limit, "E-mote motion expansion limit");
+        if (points && point_path && point_path->layers.find(&layer) == point_path->layers.end())
+            return;
         const auto layer_index=scope.ranges.size();
         if (scope.reorder) scope.ranges.emplace_back(draws.size(),draws.size());
         const auto pair = select_frame(layer, m, pose, frame);
@@ -1074,9 +1083,12 @@ private:
                         bool_field(a.get(0xc,"fx")),bool_field(a.get(0xc,"fy")),sample_opacity(pair,a,b)};
         if (t.sync) synchronize_child(*t.sync, t.xz, inheritance, local);
         t = transform(t,layer,inheritance,xz,local);
-        const auto src = string_field(*pair.a, "src"), icon = string_field(*pair.a, "icon");
-        const auto begin_draw = draws.size();
         const double type = number(layer.find("type"));
+        const double mesh_transform = number(layer.find("meshTransform"));
+        const bool need_sprite = !points || mesh_transform == 1;
+        const auto src = string_field(*pair.a, "src");
+        const auto icon = string_field(*pair.a, "icon");
+        const auto begin_draw = points ? draws.size() : draws.size();
         LayerMesh mesh_layer;
         mesh_layer.direct_parent = parent;
         mesh_layer.inherited = parent ? parent->child_chain() : nullptr;
@@ -1085,7 +1097,9 @@ private:
         mesh_layer.rigid_to_parent = mesh_layer.inherited && !inherit_vertices;
         if (points && (type == 1 || type == 5) && number(layer.find("shape")) == 0) {
             const auto label = string_field(layer, "label");
-            if (!label.empty()) {
+            const bool wanted = !label.empty() &&
+                (!wanted_points || std::binary_search(wanted_points->begin(), wanted_points->end(), label));
+            if (wanted) {
                 const auto point = warp_anchor({t.x, t.y}, mesh_layer.inherited);
                 points->try_emplace(std::string(label), std::array<float,2>{float(point.x), float(point.y)});
             }
@@ -1102,8 +1116,9 @@ private:
             scope.references.emplace_back(masks.size(), refs);
             masks.emplace_back();
         }
-        if ((type==0 || type==12) && (t.opacity>0 || points))
-            collect_sprite(archive, layer, pair, a, b, scope.tint,src, icon, t, mesh_layer);
+        if (need_sprite && (type==0 || type==12) && (t.opacity>0 || points))
+            collect_sprite(archive, layer, pair, a, b, scope.tint,src, icon, t, mesh_layer,
+                           mesh_transform);
         if (!mesh_layer.link && mesh_layer.rigid_to_parent) {
             Deformer boundary{};
             boundary.parent = mesh_layer.inherited;
@@ -1569,6 +1584,15 @@ PointShapes point_shapes(const PsbModel& model, const Pose& pose) {
         for (auto& item : shapes) item.second[0] = -item.second[0];
     return shapes;
 }
+PointShapes point_shapes(const PsbModel& model, const Pose& pose,
+                         const std::vector<std::string>& labels) {
+    PointShapes shapes;
+    Scene scene(model, pose, &shapes, &labels);
+    scene.build();
+    if (bool_field(model.primary_archive().metadata.find("mirror")))
+        for (auto& item : shapes) item.second[0] = -item.second[0];
+    return shapes;
+}
 static void composite_impl(const PsbModel& model, const Pose& pose, MutableRgbaPixels pixels, bool parallel) {
     if (!pixels.width || !pixels.height || !pixels.data || pixels.width > 8192 || pixels.height > 8192 ||
         pixels.row_bytes < std::size_t(pixels.width) * 4 ||
@@ -1870,4 +1894,78 @@ GpuFramePlan prepare_cached_gpu_frame(std::shared_ptr<const PsbModel> model,cons
     }
     return prepare_gpu_frame_impl(std::move(model),pose,width,height,cache.state_.get());
 }
+
+namespace {
+struct PointPathCompiler {
+    const PsbModel& model;
+    const std::vector<std::string>& labels;
+    PointPath path;
+    std::vector<const PsbValue*> ancestors;
+    std::unordered_set<const PsbValue*> active;
+
+    bool point_layer(const PsbValue& layer) const {
+        const double type = number(layer.find("type"));
+        if (type != 1 && type != 5) return false;
+        if (number(layer.find("shape")) != 0) return false;
+        const auto label = string_field(layer, "label");
+        return !label.empty() &&
+            std::binary_search(labels.begin(), labels.end(), label, std::less<>{});
+    }
+
+    bool motion(MotionRef ref, int depth) {
+        if (!ref.value || depth > 96) return false;
+        if (!active.insert(ref.value).second) return false;
+        bool relevant = false;
+        const auto* layers = ref.value->find("layer");
+        if (layers && layers->kind == Kind::array)
+            for (const auto& layer : layers->array)
+                relevant |= layer_node(layer, *ref.archive, depth + 1);
+        active.erase(ref.value);
+        return relevant;
+    }
+
+    bool layer_node(const PsbValue& layer, const PsbModel& archive, int depth) {
+        if (depth > 96) return false;
+        ancestors.push_back(&layer);
+        bool relevant = point_layer(layer);
+        if (const auto* children = layer.find("children");
+            children && children->kind == Kind::array)
+            for (const auto& child : children->array)
+                relevant |= layer_node(child, archive, depth + 1);
+        if (number(layer.find("type")) == 3) {
+            if (const auto* frames = layer.find("frameList");
+                frames && frames->kind == Kind::array) {
+                for (const auto& key : frames->array) {
+                    const auto* content = key.find("content");
+                    if (!content || content->kind != Kind::object) continue;
+                    const auto src = string_field(*content, "src");
+                    const auto icon = string_field(*content, "icon");
+                    relevant |= motion(find_motion(model, &archive, src, icon), depth + 1);
+                }
+            }
+        }
+        if (relevant)
+            for (const auto* ancestor : ancestors) path.layers.insert(ancestor);
+        ancestors.pop_back();
+        return relevant;
+    }
+};
+} // namespace
+
+PointPath compile_point_paths(const PsbModel& model, const std::vector<std::string>& labels) {
+    PointPathCompiler compiler{model, labels};
+    const auto& primary = model.primary_archive();
+    compiler.motion(find_motion(model, nullptr, primary.base_chara, primary.base_motion), 0);
+    return std::move(compiler.path);
+}
+
+PointShapes point_shapes(const PsbModel& model, const Pose& pose, const PointPath& path) {
+    PointShapes shapes;
+    Scene scene(model, pose, &shapes, nullptr, &path);
+    scene.build();
+    if (bool_field(model.primary_archive().metadata.find("mirror")))
+        for (auto& item : shapes) item.second[0] = -item.second[0];
+    return shapes;
+}
+
 } // namespace serica::psb

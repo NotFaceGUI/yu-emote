@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <string_view>
+#include <vector>
 
 namespace serica::psb {
 using PhysicsPoints = std::map<std::string, std::array<float, 2>, std::less<>>;
@@ -30,6 +31,8 @@ public:
     void advance(float frames, const PhysicsPoints& points, float player_x, float player_y,
                  float hair_scale, float bust_scale, float player_scale = 1.f,
                  float parts_scale = 1.f, float rotation = 0.f, float outer_rotation = 0.f);
+    // Unique point labels referenced by the ordered controls.
+    std::vector<std::string> point_labels() const;
     const PhysicsValues& variables() const noexcept;
     PsbValue state() const;
     void restore(const PsbValue&);

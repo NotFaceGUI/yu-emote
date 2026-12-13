@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 390" width="1120" height="390" role="img" aria-label="Serica Pipeline">
+  <defs>
+    <linearGradient id="sbg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0E1520"/>
+      <stop offset="100%" stop-color="#152132"/>
+    </linearGradient>
+    <marker id="sarr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#7EA4CC"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="2" y="2" width="1116" height="386" rx="20" fill="url(#sbg)" stroke="#273A54" stroke-width="1.5"/>
+  <!-- Subtle flowing silk curves -->
+  <path d="M 2 295 Q 280 230 560 285 T 1118 250" fill="none" stroke="#6E92B8" stroke-width="2" opacity="0.14"/>
+  <path d="M 2 320 Q 320 265 620 315 T 1118 282" fill="none" stroke="#6E92B8" stroke-width="1.5" opacity="0.10"/>
+
+  <!-- Header -->
+  <text x="32" y="40" fill="#EDF3FA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="16" font-weight="700" letter-spacing="0.4">SERICA（轻绡）动态立绘解算与渲染管线</text>
+  <text x="372" y="40" fill="#9FB4CA" font-family="ui-monospace, SFMono-Regular, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12">PSB v2/v3/v4 · C++17 · Deterministic Float · GLES 2/3 &amp; CPU</text>
+
+  <!-- Stage 1: Container & Model -->
+  <rect x="30" y="68" width="224" height="196" rx="14" fill="#18263A" stroke="#324B6B" stroke-width="1.4"/>
+  <text x="48" y="95" fill="#8EB5DC" font-family="ui-monospace, SFMono-Regular, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11" font-weight="700" letter-spacing="1">STAGE 01 · PARSE</text>
+  <text x="48" y="119" fill="#EDF3FA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="15" font-weight="700">容器与模型解析</text>
+  <text x="48" y="146" fill="#9FB4CA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="12">· PSB v2 / v3 / v4 文档读取</text>
+  <text x="48" y="168" fill="#9FB4CA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="12">· MDF 压缩数据流解码</text>
+  <text x="48" y="190" fill="#9FB4CA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="12">· 骨骼树与时间轴元数据</text>
+  <rect x="48" y="218" width="186" height="24" rx="12" fill="#213650" stroke="#567CA3" stroke-width="1"/>
+  <text x="141" y="234" text-anchor="middle" fill="#DCEBFA" font-family="ui-monospace, SFMono-Regular, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10.5">psb_document · psb_mdf</text>
+
+  <!-- Stage 2: Motion Solver (Hero) -->
+  <rect x="288" y="68" width="268" height="196" rx="14" fill="#1D3048" stroke="#7EA4CC" stroke-width="1.6"/>
+  <text x="306" y="95" fill="#8EB5DC" font-family="ui-monospace, SFMono-Regular, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11" font-weight="700" letter-spacing="1">STAGE 02 · SOLVE</text>
+  <text x="306" y="119" fill="#EDF3FA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="15" font-weight="700">确定性运动与物理解算</text>
+  <text x="306" y="146" fill="#9FB4CA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="12">· 多时间轴混合与过渡（Transition）</text>
+  <text x="306" y="168" fill="#9FB4CA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="12">· 骨骼物理摆动 · 风场 · 自动眨眼</text>
+  <text x="306" y="190" fill="#9FB4CA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="12">· 立体视角与控制图（Graph Control）</text>
+  <rect x="306" y="218" width="232" height="24" rx="12" fill="#213650" stroke="#567CA3" stroke-width="1"/>
+  <text x="422" y="234" text-anchor="middle" fill="#DCEBFA" font-family="ui-monospace, SFMono-Regular, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10.5">-ffp-contract=off · /fp:strict</text>
+
+  <!-- Stage 3: Mesh & Cache -->
+  <rect x="590" y="68" width="234" height="196" rx="14" fill="#18263A" stroke="#324B6B" stroke-width="1.4"/>
+  <text x="608" y="95" fill="#8EB5DC" font-family="ui-monospace, SFMono-Regular, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11" font-weight="700" letter-spacing="1">STAGE 03 · MESH</text>
+  <text x="608" y="119" fill="#EDF3FA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="15" font-weight="700">网格组合与帧缓存</text>
+  <text x="608" y="146" fill="#9FB4CA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="12">· 层级网格变形与混合权重</text>
+  <text x="608" y="168" fill="#9FB4CA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="12">· Grid Cache 复用变形网格</text>
+  <text x="608" y="190" fill="#9FB4CA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="12">· 帧签名去重跳过冗余重绘</text>
+  <rect x="608" y="218" width="198" height="24" rx="12" fill="#213650" stroke="#567CA3" stroke-width="1"/>
+  <text x="707" y="234" text-anchor="middle" fill="#DCEBFA" font-family="ui-monospace, SFMono-Regular, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10.5">grid_cache · frame_sig</text>
+
+  <!-- Stage 4: Dual Renderers -->
+  <!-- GPU Card -->
+  <rect x="858" y="68" width="232" height="90" rx="14" fill="#1D3048" stroke="#7EA4CC" stroke-width="1.5"/>
+  <text x="876" y="92" fill="#8EB5DC" font-family="ui-monospace, SFMono-Regular, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="1">GPU BACKEND</text>
+  <text x="876" y="115" fill="#EDF3FA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="14" font-weight="700">OpenGL ES 2 / 3 渲染</text>
+  <text x="876" y="138" fill="#9FB4CA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="11.5">Texture Pool 纹理池与批绘制</text>
+
+  <!-- CPU Card -->
+  <rect x="858" y="174" width="232" height="90" rx="14" fill="#18263A" stroke="#324B6B" stroke-width="1.4"/>
+  <text x="876" y="198" fill="#8EB5DC" font-family="ui-monospace, SFMono-Regular, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="1">CPU BACKEND</text>
+  <text x="876" y="221" fill="#EDF3FA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="14" font-weight="700">直线 RGBA8 参考合成</text>
+  <text x="876" y="244" fill="#9FB4CA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="11.5">无 GPU 环境 / 像素级回归对账</text>
+
+  <!-- Bottom Full-Width C ABI Integration Bar -->
+  <rect x="30" y="294" width="1060" height="66" rx="14" fill="#142031" stroke="#496B91" stroke-width="1.4" stroke-dasharray="7 5"/>
+  <rect x="48" y="315" width="152" height="24" rx="12" fill="#213650" stroke="#567CA3" stroke-width="1"/>
+  <text x="124" y="331" text-anchor="middle" fill="#DCEBFA" font-family="ui-monospace, SFMono-Regular, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11" font-weight="700">runtime_abi_v1</text>
+  <text x="218" y="324" fill="#EDF3FA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="13.5" font-weight="700">稳定 C ABI 边界 · 支持宿主运行时按需 dlopen（如 Selenis）</text>
+  <text x="218" y="346" fill="#9FB4CA" font-family="ui-monospace, SFMono-Regular, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11">serica_query_runtime_api · libserica.so (16 KiB ELF · ThinLTO) · CMake Serica::Motion / Serica::Gles / Serica::Headers</text>
+
+  <!-- Stage Arrows -->
+  <path d="M 254 166 L 286 166" fill="none" stroke="#7EA4CC" stroke-width="2" marker-end="url(#sarr)"/>
+  <path d="M 556 166 L 588 166" fill="none" stroke="#7EA4CC" stroke-width="2" marker-end="url(#sarr)"/>
+  <path d="M 824 146 L 856 116" fill="none" stroke="#7EA4CC" stroke-width="2" marker-end="url(#sarr)"/>
+  <path d="M 824 186 L 856 216" fill="none" stroke="#7EA4CC" stroke-width="2" marker-end="url(#sarr)"/>
+  <!-- Down arrow into ABI bar -->
+  <path d="M 974 264 L 974 292" fill="none" stroke="#7EA4CC" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#sarr)"/>
+</svg>

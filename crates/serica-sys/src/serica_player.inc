@@ -515,13 +515,13 @@ uint32_t serica_player_get_stereovision_screen(const SericaPlayerHandle* player)
 
 static const serica::psb::GpuMesh* plan_mesh_at(const SericaPlanHandle* plan,
                                                 uint32_t index) noexcept {
-    if (!plan || index >= plan->plan.meshes.size()) return nullptr;
-    return &plan->plan.meshes[index];
+    if (!plan || index >= plan->plan->meshes.size()) return nullptr;
+    return &plan->plan->meshes[index];
 }
 static const serica::PsbTexture* plan_atlas_at(const SericaPlanHandle* plan,
                                                uint32_t index) noexcept {
-    if (!plan || index >= plan->plan.atlases.size()) return nullptr;
-    return plan->plan.atlases[index].get();
+    if (!plan || index >= plan->plan->atlases.size()) return nullptr;
+    return plan->plan->atlases[index].get();
 }
 
 SericaPlanHandle* serica_player_prepare_plan(const SericaPlayerHandle* player,
@@ -538,7 +538,7 @@ SericaPlanHandle* serica_player_prepare_plan(const SericaPlayerHandle* player,
             return nullptr;
         }
         auto handle = std::make_unique<SericaPlanHandle>();
-        handle->plan = std::move(*source);
+        handle->plan = std::move(source);
         set_error(error, error_size, "");
         return handle.release();
     } catch (const std::exception& failure) {
@@ -555,30 +555,30 @@ void serica_plan_free(SericaPlanHandle* plan) {
 }
 
 uint32_t serica_plan_width(const SericaPlanHandle* plan) {
-    return plan ? plan->plan.width : 0;
+    return plan ? plan->plan->width : 0;
 }
 
 uint32_t serica_plan_height(const SericaPlanHandle* plan) {
-    return plan ? plan->plan.height : 0;
+    return plan ? plan->plan->height : 0;
 }
 
 uint32_t serica_plan_mask_count(const SericaPlanHandle* plan) {
-    return plan ? plan->plan.mask_count : 0;
+    return plan ? plan->plan->mask_count : 0;
 }
 
 uint32_t serica_plan_clear_color(const SericaPlanHandle* plan) {
     if (!plan) return 0;
-    const auto& c = plan->plan.clear;
+    const auto& c = plan->plan->clear;
     return (uint32_t(c[0]) << 24) | (uint32_t(c[1]) << 16) | (uint32_t(c[2]) << 8) |
            uint32_t(c[3]);
 }
 
 int serica_plan_smoothing(const SericaPlanHandle* plan) {
-    return plan && plan->plan.smoothing ? 1 : 0;
+    return plan && plan->plan->smoothing ? 1 : 0;
 }
 
 uint32_t serica_plan_atlas_count(const SericaPlanHandle* plan) {
-    return plan ? uint32_t(plan->plan.atlases.size()) : 0;
+    return plan ? uint32_t(plan->plan->atlases.size()) : 0;
 }
 
 uint32_t serica_plan_atlas_width(const SericaPlanHandle* plan, uint32_t index) {
@@ -614,7 +614,7 @@ size_t serica_plan_atlas_copy_rgba(const SericaPlanHandle* plan, uint32_t index,
 }
 
 uint32_t serica_plan_mesh_count(const SericaPlanHandle* plan) {
-    return plan ? uint32_t(plan->plan.meshes.size()) : 0;
+    return plan ? uint32_t(plan->plan->meshes.size()) : 0;
 }
 
 uint32_t serica_plan_mesh_atlas(const SericaPlanHandle* plan, uint32_t mesh) {
@@ -738,22 +738,22 @@ int serica_plan_mesh_spatial_at(const SericaPlanHandle* plan, uint32_t mesh, uin
 }
 
 uint32_t serica_plan_op_count(const SericaPlanHandle* plan) {
-    return plan ? uint32_t(plan->plan.ops.size()) : 0;
+    return plan ? uint32_t(plan->plan->ops.size()) : 0;
 }
 
 uint32_t serica_plan_op_kind(const SericaPlanHandle* plan, uint32_t op) {
-    if (!plan || op >= plan->plan.ops.size()) return 0;
-    return uint32_t(plan->plan.ops[op].kind);
+    if (!plan || op >= plan->plan->ops.size()) return 0;
+    return uint32_t(plan->plan->ops[op].kind);
 }
 
 uint32_t serica_plan_op_mask(const SericaPlanHandle* plan, uint32_t op) {
-    if (!plan || op >= plan->plan.ops.size()) return 0;
-    return plan->plan.ops[op].mask;
+    if (!plan || op >= plan->plan->ops.size()) return 0;
+    return plan->plan->ops[op].mask;
 }
 
 uint32_t serica_plan_op_mesh(const SericaPlanHandle* plan, uint32_t op) {
-    if (!plan || op >= plan->plan.ops.size()) return 0;
-    return plan->plan.ops[op].mesh;
+    if (!plan || op >= plan->plan->ops.size()) return 0;
+    return plan->plan->ops[op].mesh;
 }
 
 int serica_player_chara_profile_available(const SericaPlayerHandle* player) {

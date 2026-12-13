@@ -33,10 +33,11 @@ public:
     // default producer has no plan; a PSB producer returns one for its current
     // display pose. The plan pins its model and atlases, so it stays valid
     // after later player or producer calls.
-    virtual std::optional<psb::GpuFramePlan> frame_plan(std::uint32_t width, std::uint32_t height) {
+    virtual std::shared_ptr<const psb::GpuFramePlan> frame_plan(std::uint32_t width,
+                                                                std::uint32_t height) {
         (void)width;
         (void)height;
-        return std::nullopt;
+        return nullptr;
     }
     // Return a genuinely independently owned producer/player. This is the
     // embedding's actual model clone, not Lua IEmotePlayer::clone's borrowed

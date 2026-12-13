@@ -45,6 +45,20 @@ fn find_cmake() -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_file())
 }
 
+fn emit_rerun_for_tree(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            emit_rerun_for_tree(&path);
+        } else {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+}
+
 fn emit_link_search(prefix: &Path) {
     for directory in ["lib", "lib64"] {
         let path = prefix.join(directory);
@@ -67,14 +81,9 @@ fn main() {
         "cargo:rerun-if-changed={}",
         serica_dir.join("CMakeLists.txt").display()
     );
-    println!(
-        "cargo:rerun-if-changed={}",
-        serica_dir.join("src").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        serica_dir.join("include").display()
-    );
+    emit_rerun_for_tree(&serica_dir.join("src"));
+    emit_rerun_for_tree(&serica_dir.join("include"));
+    emit_rerun_for_tree(&serica_dir.join("cmake"));
     println!("cargo:rerun-if-env-changed=SERICA_CMAKE");
 
     if let Some(cmake) = find_cmake() {

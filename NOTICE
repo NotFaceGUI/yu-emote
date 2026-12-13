@@ -10,7 +10,7 @@ GPL.
 This product includes software developed by third parties.
 
 1. Serica (https://github.com/PorisRora/Serica)
-   Commit 8451c52a774d1b23002aa8bb65726556e39cd205.
+   Commit cfa8d385816a5d7083efbc37df7ed28a72539298 (v0.1.1).
    Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
 
    The complete Serica source is vendored in `vendor/serica/`, together with its
@@ -24,7 +24,9 @@ This product includes software developed by third parties.
    - `spec: win` RGBA4444 decodes as D3DFMT_A4R4G4B4 (alpha bits 15..12).
    - `images.hpp` includes `<string>` so MSVC include order is not significant.
    - `EmoteSurfaceProducer::frame_plan` exposes the current `GpuFramePlan` for
-     the host's native wgpu renderer.
+     the host's native wgpu renderer, with a shared plan cache.
+   - PointShapes/plan caches and a compiled point-path filter reduce the
+     per-frame CPU traversal without changing rendering output.
 
 2. FreeMote and the FreeMote WebGL runtime
    (https://github.com/UlyssesWu/FreeMote), CC BY-NC-SA 4.0.

@@ -28,7 +28,7 @@ struct SericaPlayerHandle {
 };
 
 struct SericaPlanHandle {
-    serica::psb::GpuFramePlan plan;
+    std::shared_ptr<const serica::psb::GpuFramePlan> plan;
 };
 
 namespace {
