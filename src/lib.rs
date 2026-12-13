@@ -57,6 +57,7 @@ pub mod player;
 pub mod runtime;
 pub mod serica;
 pub mod soft;
+pub mod stage;
 pub mod texture;
 pub mod yuris;
 
@@ -69,8 +70,11 @@ pub use player::{
 };
 pub use runtime::{EMOTE_TICKS_PER_SECOND, Emote, TimelinePlayMode};
 pub use serica::{CpuFrame, SericaEmote};
+pub use stage::{EmoteInfoAnswer, EmoteStage, EmoteStageReport};
 pub use texture::DecodedTexture;
-pub use yuris::{Capability, EmoteArg, YurisEmote};
+pub use yuris::{
+    Capability, EmoteAction, EmoteArg, EmoteConfig, EmoteInfoRequest, EmoteRequest, YurisEmote,
+};
 
 /// Crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

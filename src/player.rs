@@ -1466,15 +1466,65 @@ impl EmotePlayer {
         });
     }
 
+    /// Render the current pose into a caller-owned texture.
+    ///
+    /// `clear` replaces the plan clear color on the native path. A layer
+    /// compositor normally passes `Some([0, 0, 0, 0])` so only character
+    /// pixels reach the target. The CPU fallback keeps the compositor's
+    /// authored clear color.
+    pub fn render_to(
+        &mut self,
+        target: &wgpu::Texture,
+        clear: Option<[u8; 4]>,
+    ) -> Result<GpuStats, EmoteError> {
+        if self.device.is_none() {
+            return Err(EmoteError::NotReady(Capability::DataOnly));
+        }
+        let plan = self
+            .emote
+            .player()
+            .prepare_plan(self.canvas[0], self.canvas[1])?;
+        if target.width() != plan.width() || target.height() != plan.height() {
+            return Err(EmoteError::Gpu(format!(
+                "target {}x{} does not match plan {}x{}",
+                target.width(),
+                target.height(),
+                plan.width(),
+                plan.height()
+            )));
+        }
+        if let Some(native) = self.native.as_mut() {
+            match native.render_with_clear(&plan, target, clear) {
+                Ok(stats) => {
+                    self.dirty = false;
+                    return Ok(stats);
+                }
+                Err(NativeError::Unsupported(_reason)) => {
+                    // Fall through to the CPU compositor and upload path.
+                }
+                Err(NativeError::Gpu(message)) => return Err(EmoteError::Gpu(message)),
+            }
+        }
+        let (image, _stats) = self.render_cpu()?;
+        if image.width != target.width() || image.height != target.height() {
+            return Err(EmoteError::Gpu(format!(
+                "CPU frame {}x{} does not match target {}x{}",
+                image.width,
+                image.height,
+                target.width(),
+                target.height()
+            )));
+        }
+        self.upload_image(target, &image)?;
+        self.dirty = false;
+        Ok(GpuStats::default())
+    }
+
     /// Render and upload to the host device.
     pub fn render(&mut self) -> Result<GpuFrame, EmoteError> {
         if self.device.is_none() {
             return Err(EmoteError::NotReady(Capability::DataOnly));
         }
-        let queue = self
-            .queue
-            .clone()
-            .ok_or(EmoteError::NotReady(Capability::DataOnly))?;
         if self.native.is_some() {
             let trace = std::env::var_os("YURIS_GPU_TRACE").is_some();
             let plan_started = std::time::Instant::now();
@@ -1521,6 +1571,24 @@ impl EmotePlayer {
             .target
             .as_ref()
             .ok_or_else(|| EmoteError::Gpu("no Serica upload target".to_owned()))?;
+        self.upload_image(&target.texture, &image)?;
+        let view = target
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.dirty = false;
+        Ok(GpuFrame {
+            view,
+            width: image.width,
+            height: image.height,
+            stats: GpuStats::default(),
+        })
+    }
+
+    fn upload_image(&self, target: &wgpu::Texture, image: &RenderImage) -> Result<(), EmoteError> {
+        let queue = self
+            .queue
+            .as_ref()
+            .ok_or(EmoteError::NotReady(Capability::DataOnly))?;
         let unpadded = image.width as usize * 4;
         let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
         let padded = unpadded.div_ceil(alignment) * alignment;
@@ -1540,7 +1608,7 @@ impl EmotePlayer {
         };
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &target.texture,
+                texture: target,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -1557,16 +1625,7 @@ impl EmotePlayer {
                 depth_or_array_layers: 1,
             },
         );
-        let view = target
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        self.dirty = false;
-        Ok(GpuFrame {
-            view,
-            width: image.width,
-            height: image.height,
-            stats: GpuStats::default(),
-        })
+        Ok(())
     }
 
     /// Read a rendered frame back to RGBA8.
@@ -1575,8 +1634,16 @@ impl EmotePlayer {
             .target
             .as_ref()
             .ok_or_else(|| EmoteError::Gpu("no rendered target".to_owned()))?;
-        let width = frame.width;
-        let height = frame.height;
+        self.read_texture(&target.texture, frame.width, frame.height)
+    }
+
+    /// Read any compatible texture back to tightly packed RGBA8.
+    pub fn read_texture(
+        &self,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, EmoteError> {
         let unpadded = u64::from(width) * 4;
         let alignment = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let padded = unpadded.div_ceil(alignment) * alignment;
@@ -1599,7 +1666,7 @@ impl EmotePlayer {
         });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &target.texture,
+                texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,

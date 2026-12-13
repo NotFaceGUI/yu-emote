@@ -702,12 +702,36 @@ impl NativeRenderer {
         plan: &Plan,
         target: &wgpu::Texture,
     ) -> Result<crate::gpu::GpuStats, NativeError> {
+        self.render_with_clear(plan, target, None)
+    }
+
+    /// Render one plan into `target`, optionally replacing the plan clear color.
+    pub fn render_with_clear(
+        &mut self,
+        plan: &Plan,
+        target: &wgpu::Texture,
+        clear_override: Option<[u8; 4]>,
+    ) -> Result<crate::gpu::GpuStats, NativeError> {
         let trace = std::env::var_os("YURIS_GPU_TRACE").is_some();
         let started = std::time::Instant::now();
         let width = plan.width();
         let height = plan.height();
         if width == 0 || height == 0 {
             return Err(NativeError::Gpu("zero-sized plan".to_owned()));
+        }
+        if target.width() != width || target.height() != height {
+            return Err(NativeError::Gpu(format!(
+                "target {}x{} does not match plan {width}x{height}",
+                target.width(),
+                target.height()
+            )));
+        }
+        if target.format() != crate::gpu::TARGET_FORMAT {
+            return Err(NativeError::Gpu(format!(
+                "target format {:?} does not match {:?}",
+                target.format(),
+                crate::gpu::TARGET_FORMAT
+            )));
         }
         // Copy each mesh once per frame, then validate before touching GPU state.
         let meshes: Vec<Option<Mesh>> = (0..plan.mesh_count())
@@ -841,7 +865,7 @@ impl NativeRenderer {
                 OpKind::DrawColor => color_ops.push(op.mesh),
             }
         }
-        let clear = plan.clear_rgba();
+        let clear = clear_override.unwrap_or_else(|| plan.clear_rgba());
         let alpha = clear[3] as f32 / 255.0;
         let clear_color = wgpu::Color {
             r: (clear[0] as f32 / 255.0 * alpha) as f64,

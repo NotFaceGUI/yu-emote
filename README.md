@@ -7,7 +7,7 @@ The animation core is now [`Serica`](https://github.com/PorisRora/Serica)
 (`vendor/serica`, GPL-3.0-or-later). The previous `eluna` runtime, the
 `plan`/`soft`/`gpu` renderers and the old player facade have been removed.
 Serica supplies PSB v2/v3/v4 parsing, MDF/body decryption, motion/timeline
-evaluation, mesh chains, physics, masks and the official-shaped player state.
+evaluation, mesh chains, physics, masks and the player state.
 
 > E-mote is a 2D character-animation middleware by M2 Co., Ltd. This project is
 > not affiliated with M2. It only reads E-mote data files.
@@ -19,12 +19,13 @@ vendor/serica/            vendored Serica C++17 core (GPL-3.0-or-later)
   PSB v2/v3/v4, MDF/keys, timelines, physics, masks, player state
 crates/serica-sys/        C ABI bridge + safe Rust wrapper (all unsafe isolated)
 src/serica.rs             SericaEmote: model + CPU compositor
-src/player.rs             official IEmoteDevice/IEmotePlayer-shaped facade
+src/player.rs             YU-RIS device/player facade over Serica
 src/runtime.rs            Emote alias, TimelinePlayMode, tick rate
 src/soft.rs               RenderImage/SoftStats/ViewTransform
 src/gpu.rs                wgpu frame types + headless device helper
 src/gpu_native.rs         native wgpu executor for Serica GpuFramePlan
-src/yuris.rs              YU-RIS EMOTE/EMOTEINFO adapter state
+src/yuris.rs              YU-RIS EMOTE/EMOTEINFO request protocol
+src/stage.rs              multi-player stage keyed by layer/character ID
 src/bin/*                 psb-info, psb-render, psb-player, psb-bench, psb-plan
 ```
 
@@ -39,12 +40,58 @@ src/bin/*                 psb-info, psb-render, psb-player, psb-bench, psb-plan
 | Timelines, variables, physics, blink/mouth/controls, masks, stereovision | ✅ Serica |
 | CPU compositor | ✅ `SericaEmote::render_cpu` |
 | Native `wgpu` renderer for Serica `GpuFramePlan` | ✅ normal composite, alpha masks, tint, gain, grayscale |
+| YU-RIS `EMOTE` protocol (`SKIP`/`VAR`/`PLAY`/`STOP`/`RATIO`, global tuning) | ✅ parser/dispatcher; reference parity for `PLAY=2`/`RATIO` pending |
+| Multi-player `EmoteStage` keyed by layer/character ID | ✅ load/apply/advance/query/render |
+| External-target layer rendering | ✅ native `render_to` with transparent clear; CPU fallback uses the model clear |
+| `yuris-kernel` adapter | ⏳ yu-emote side ready; kernel wiring pending |
 | Exotic blend modes / mosaic / blur | ⏳ reported as unsupported; frame falls back to the CPU compositor |
-| YU-RIS `EmoteDevice`/`EmotePlayer` facade | ✅ Serica-backed |
+| YU-RIS device/player facade | ✅ Serica-backed |
 | CLI: `psb-info`, `psb-render`, `psb-player`, `psb-bench`, `psb-plan` | ✅ |
 | `psb-key-search` | ✅ raw PSB v2/v3/v4; MDF/LZ4 wrappers must be unwrapped first |
 | `psb-dump`, `psb-anim` | ⏳ restore as Serica-native tools (`psb-player --gpu` covers the old `psb-gpu`) |
-| Pixel parity vs official `YSEmote.dll` | ⏳ GPU is near-identical; byte parity pending |
+| Pixel parity vs reference runtime captures | ⏳ GPU is near-identical; byte parity pending |
+
+## Kernel handoff
+
+The crate exposes a kernel-facing layer on top of the player facade:
+
+- `EmoteRequest` parses the YU-RIS `EMOTE` argument protocol by name:
+  `SKIP`, `VAR`/`VAR2`/`VARNUM`/`TIME`, `LABEL`/`PLAY`/`STOP`/`RATIO`,
+  and global `HAIR`/`BUST`/`PARTS`/`SMOOTH` tuning.
+- `EmoteStage` owns several players keyed by layer/character ID, applies
+  requests, advances them together, suspends/resumes them, and answers
+  `EMOTEINFO` animation/label queries.
+- `EmotePlayer::render_to` renders into a caller-owned `wgpu::Texture` with
+  `TARGET_FORMAT`; `EmoteStage::render` clears it transparent on the native
+  path so the existing layer compositor can place it as a normal RGBA layer.
+  Plans that fall back to the CPU compositor keep the authored clear.
+
+```rust
+let mut stage = EmoteStage::new(EmoteDevice::new(device, queue, options)?);
+let _size = stage.load("CH_1", &psb_bytes)?;
+let request = EmoteRequest::parse([
+    ("ID", EmoteArg::from("CH_1")),
+    ("LABEL", EmoteArg::from("idle")),
+    ("PLAY", EmoteArg::Int(1)),
+])?;
+stage.apply(&request)?;
+stage.advance(16.0)?;
+stage.render("CH_1", &target)?;
+```
+
+The kernel-side adapter is not wired yet. `yuris-kernel/yu-emote` still points
+at the pre-Serica commit; moving that pointer is a separate step. The remaining
+wiring is:
+
+1. `yu-rt`: a host trait for `EMOTE`/`EMOTEINFO`, named arguments, and
+   `SYSTEMINFO[EMOTE]` capability reporting.
+2. `crates/yu-emote-host`: consume layer loads, read PSB bytes, feed model
+   screen sizes back to the graphics state, and drive the stage per frame.
+3. `yu-render/core`: read raw PSB bytes before image decoding.
+4. `yu-render/wgpu`: register the stage's texture under the layer asset key so
+   `TextureRef::Asset` samples it without changing the frame contract.
+5. `yu-engine`: boot/frame hooks and an explicit per-game key option; no key is
+   stored in this repository.
 
 ## Usage
 
@@ -57,7 +104,7 @@ cargo run --release --bin psb-key-search -- model.psb
 cargo run --release --bin psb-render -- model.psb --key 0x... \
   --timeline sample_00 --time 30 --canvas 800x1080 --out frame.png
 
-# Official-shaped player (CPU, or --gpu native wgpu)
+# YU-RIS-facing player (CPU, or --gpu native wgpu)
 cargo run --release --bin psb-player -- model.psb --timeline 待機ループ00 \
   --ticks 120 --canvas 800x600 --out frame.png
 cargo run --release --bin psb-player -- model.psb --gpu --out frame.png
@@ -103,12 +150,30 @@ is a build dependency; on Windows the MSVC Build Tools CMake is auto-detected.
 C++ objects are built in Release to keep one MSVC CRT/`_ITERATOR_DEBUG_LEVEL`
 across the bridge and the library.
 
-The vendored core carries three local fixes, documented in
+The vendored core carries local patches, documented in
 `vendor/serica/PROVENANCE.md`:
 
 1. PSB v2 timelines may omit `diff`; treat absence as 0.
 2. `spec: win` `RGBA4444` decodes as `D3DFMT_A4R4G4B4`.
 3. `images.hpp` includes `<string>` so MSVC include order is not significant.
+4. `EmoteSurfaceProducer::frame_plan` exposes the current `GpuFramePlan`, with
+   a shared plan cache for the native renderer.
+5. Point-pose caches and a compiled point-path filter reduce per-frame CPU
+   traversal without changing rendering output.
+
+## Tests
+
+Model-backed tests skip unless a PSB path is supplied. The per-game key is read
+from the environment and is never stored in this repository.
+
+```bash
+YURIS_EMOTE_SAMPLE=/path/to/model.psb cargo test --test stage
+YURIS_EMOTE_SAMPLE=/path/to/model.psb cargo test --test serica
+cargo test --test yuris
+```
+
+`--test stage` covers the `EMOTE` protocol, multi-player staging, external
+target rendering and transparent layer clear.
 
 ## Licensing
 
@@ -132,8 +197,8 @@ Game assets used for local verification (the YU-RIS sample and the Nekopara
 `*.pure.psb` files) remain the property of their respective rights holders and
 are not included in this repository.
 
-The official `YSEmote.dll` / `emotedriver.dll` are used only as an
-interoperability oracle; no official code or shader source is copied.
+Reference runtime binaries are used only as an interoperability oracle; no
+runtime code or shader source is copied.
 
 ## Related
 

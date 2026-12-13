@@ -80,6 +80,10 @@ pub enum EmoteError {
     #[error("unsupported EMOTEINFO field `{0}`")]
     UnsupportedInfo(String),
 
+    /// A command addressed a player/layer that is not registered.
+    #[error("unknown E-mote player `{0}`")]
+    UnknownPlayer(String),
+
     /// An official SDK method exists but is not implemented by this backend.
     #[error("unsupported official API feature: {0}")]
     UnsupportedFeature(&'static str),
