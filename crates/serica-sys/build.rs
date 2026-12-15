@@ -102,6 +102,21 @@ fn android_abi(target_arch: &str) -> Option<&'static str> {
     }
 }
 
+fn find_file_named(root: &Path, name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_file_named(&path, name) {
+                return Some(found);
+            }
+        } else if path.file_name().and_then(|file| file.to_str()) == Some(name) {
+            return Some(path);
+        }
+    }
+    None
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let serica_dir = manifest_dir.join("../../vendor/serica");
@@ -177,6 +192,32 @@ fn main() {
     }
     let destination = cmake.build();
     emit_link_search(&destination);
+    if is_android {
+        let runtime = find_file_named(&destination, "libserica.so").unwrap_or_else(|| {
+            panic!(
+                "libserica.so not installed under {}",
+                destination.display()
+            )
+        });
+        if let Some(parent) = runtime.parent() {
+            println!("cargo:rustc-link-search=native={}", parent.display());
+        }
+        // 固定拷到 target/<triple>/<profile>/libserica.so，供 build.sh 收进 jniLibs。
+        let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+        let profile_dir = out_dir
+            .ancestors()
+            .nth(3)
+            .expect("OUT_DIR has build profile ancestor")
+            .to_path_buf();
+        let staged = profile_dir.join("libserica.so");
+        std::fs::copy(&runtime, &staged).unwrap_or_else(|error| {
+            panic!(
+                "failed to copy {} to {}: {error}",
+                runtime.display(),
+                staged.display()
+            )
+        });
+    }
 
     let mut bridge = cc::Build::new();
     bridge
