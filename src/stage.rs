@@ -166,6 +166,19 @@ impl EmoteStage {
             .map(|entry| [entry.width, entry.height])
     }
 
+    /// Set one player's render canvas (overrides the model's authored
+    /// `screenSize` with the engine screen target).
+    pub fn set_canvas(&mut self, id: &str, canvas: [u32; 2]) -> bool {
+        let canvas = [canvas[0].max(1), canvas[1].max(1)];
+        let Some(entry) = self.players.get_mut(id) else {
+            return false;
+        };
+        entry.width = canvas[0];
+        entry.height = canvas[1];
+        entry.player.set_canvas(canvas[0], canvas[1]);
+        true
+    }
+
     /// Apply one parsed request to its addressed player, or to all players for
     /// a global tuning request.
     pub fn apply(&mut self, request: &EmoteRequest) -> Result<EmoteStageReport, EmoteError> {
@@ -240,7 +253,7 @@ impl EmoteStage {
             return Ok(());
         }
         for entry in self.players.values_mut() {
-            entry.player.update_milliseconds_capped(milliseconds)?;
+            entry.player.update_milliseconds(milliseconds)?;
         }
         Ok(())
     }

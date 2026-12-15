@@ -25,8 +25,32 @@ pub const OFFICIAL_INTERFACE_VERSION: u32 = 1000;
 /// One native 1/60 s tick.
 pub const EMOTE_TICKS_PER_SECOND: f32 = 60.0;
 
-/// Upper bound applied by [`EmotePlayer::update_milliseconds_capped`].
-pub const EMOTE_UPDATE_MS_CAP: f32 = 100.0;
+/// Official delta ceiling (milliseconds) used by the YU-RIS engine's
+/// per-frame E-mote clock (`FUN_0041aa70`; float constant `10000.0f`).
+///
+/// A delta strictly greater than this is replaced by a single 60 Hz tick
+/// (`EMOTE_UPDATE_RESET_MS`) before being passed to `Progress` as
+/// `ms * 0.06` (`FUN_00414b34`). Ordinary frame deltas, including hitches
+/// above 100 ms, are *not* clamped: clamping them drops wall-clock time and
+/// makes every animation permanently slower than the engine.
+pub const EMOTE_UPDATE_MAX_DELTA_MS: f32 = 10000.0;
+
+/// Replacement delta (milliseconds) applied when the real delta exceeds
+/// [`EMOTE_UPDATE_MAX_DELTA_MS`] (one 60 Hz frame, `16.6666f`).
+pub const EMOTE_UPDATE_RESET_MS: f32 = 16.6666;
+
+/// Convert an engine wall-clock delta (milliseconds) into native 60 Hz
+/// E-mote ticks using the official rules.
+pub fn official_update_ticks(milliseconds: f32) -> f32 {
+    let delta = if !milliseconds.is_finite() || milliseconds <= 0.0 {
+        0.0
+    } else if milliseconds > EMOTE_UPDATE_MAX_DELTA_MS {
+        EMOTE_UPDATE_RESET_MS
+    } else {
+        milliseconds
+    };
+    delta * EMOTE_TICKS_PER_SECOND / 1000.0
+}
 
 /// Official mask mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -480,6 +504,7 @@ pub struct EmotePlayer {
     view: Option<ViewTransform>,
     #[allow(dead_code)]
     margin: f32,
+    output_flip_x: bool,
     dirty: bool,
 }
 
@@ -557,6 +582,7 @@ impl EmotePlayer {
             canvas,
             view: options.view,
             margin: options.margin.max(0.0),
+            output_flip_x: false,
             dirty: true,
         };
         player.apply_view();
@@ -608,6 +634,24 @@ impl EmotePlayer {
     /// Set the canvas from an array.
     pub fn set_canvas_array(&mut self, canvas: [u32; 2]) {
         self.set_canvas(canvas[0], canvas[1]);
+    }
+
+    /// Mirror the rendered frame horizontally before it is returned.
+    ///
+    /// The official YU-RIS E-mote view matrix negates `_11` in its D3D9
+    /// projection (`FUN_004148e4`); the host uses this switch so the Serica
+    /// canvas has the same left/right orientation as the official render
+    /// target. Applied consistently on CPU and native GPU paths.
+    pub fn set_output_flip_x(&mut self, flip: bool) {
+        if self.output_flip_x != flip {
+            self.output_flip_x = flip;
+            self.dirty = true;
+        }
+    }
+
+    /// Whether rendered frames are mirrored horizontally.
+    pub const fn output_flip_x(&self) -> bool {
+        self.output_flip_x
     }
 
     /// Explicit outer view.
@@ -854,15 +898,19 @@ impl EmotePlayer {
         self.progress(seconds * EMOTE_TICKS_PER_SECOND)
     }
 
-    /// Advance by milliseconds, capped the way the official JS player caps a
-    /// single update at 100 ms.
+    /// Advance by wall-clock milliseconds using the official YU-RIS clock
+    /// rules (`FUN_0041aa70` + `FUN_00414b34`): real deltas up to 10000 ms are
+    /// preserved; a larger delta becomes one 60 Hz tick (16.6666 ms).
+    pub fn update_milliseconds(&mut self, milliseconds: f32) -> Result<(), EmoteError> {
+        self.progress(official_update_ticks(milliseconds))
+    }
+
+    /// Backwards-compatible alias for [`Self::update_milliseconds`].
+    ///
+    /// The old 100 ms clamp was a bug: it discarded real wall-clock time on
+    /// every stalled frame and made E-mote animations run slow.
     pub fn update_milliseconds_capped(&mut self, milliseconds: f32) -> Result<(), EmoteError> {
-        let capped = if milliseconds.is_finite() {
-            milliseconds.clamp(0.0, EMOTE_UPDATE_MS_CAP)
-        } else {
-            0.0
-        };
-        self.progress(capped * EMOTE_TICKS_PER_SECOND / 1000.0)
+        self.update_milliseconds(milliseconds)
     }
 
     /// Whether any timeline is active.
@@ -1418,11 +1466,14 @@ impl EmotePlayer {
     pub fn render_cpu(&mut self) -> Result<(RenderImage, SoftStats), EmoteError> {
         let frame = self.emote.render_cpu(self.canvas)?;
         let visible = frame.visible_pixels();
-        let image = RenderImage {
+        let mut image = RenderImage {
             width: frame.width,
             height: frame.height,
             rgba8: frame.pixels,
         };
+        if self.output_flip_x {
+            flip_rgba_horizontal(&mut image);
+        }
         let stats = SoftStats {
             covered: visible,
             ..SoftStats::default()
@@ -1494,6 +1545,7 @@ impl EmotePlayer {
             )));
         }
         if let Some(native) = self.native.as_mut() {
+            native.set_flip_x(self.output_flip_x);
             match native.render_with_clear(&plan, target, clear) {
                 Ok(stats) => {
                     self.dirty = false;
@@ -1544,6 +1596,7 @@ impl EmotePlayer {
                 .native
                 .as_mut()
                 .ok_or_else(|| EmoteError::Gpu("no native renderer".to_owned()))?;
+            native.set_flip_x(self.output_flip_x);
             match native.render(&plan, &target.texture) {
                 Ok(stats) => {
                     let view = target
@@ -1727,5 +1780,71 @@ impl EmotePlayer {
         self.emote.advance_ticks(ticks.max(0.0))?;
         self.dirty = true;
         Ok(())
+    }
+}
+
+fn flip_rgba_horizontal(image: &mut RenderImage) {
+    let width = image.width as usize;
+    if width < 2 || image.height == 0 {
+        return;
+    }
+    let row_bytes = width * 4;
+    for y in 0..image.height as usize {
+        let row = &mut image.rgba8[y * row_bytes..(y + 1) * row_bytes];
+        let mut x = 0usize;
+        while x < width / 2 {
+            let mirror = width - 1 - x;
+            let (left, right) = row.split_at_mut(mirror * 4);
+            left[x * 4..x * 4 + 4].swap_with_slice(&mut right[..4]);
+            x += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod update_clock_tests {
+    use super::*;
+
+    #[test]
+    fn frame_delta_above_100ms_is_not_discarded() {
+        // 150 ms must advance 9 native ticks, not the old 6.
+        assert!((official_update_ticks(150.0) - 9.0).abs() < 1e-5);
+        assert!((official_update_ticks(100.0) - 6.0).abs() < 1e-5);
+        assert!((official_update_ticks(16.6666) - 0.999996).abs() < 1e-4);
+    }
+
+    #[test]
+    fn huge_delta_resets_to_one_tick() {
+        // Official FUN_0041aa70: dt > 10000.0f -> 16.6666f (one 60 Hz tick).
+        assert!((official_update_ticks(10000.0) - 600.0).abs() < 1e-3);
+        assert!((official_update_ticks(10000.1) - 0.999996).abs() < 1e-4);
+        assert!((official_update_ticks(1_000_000.0) - 0.999996).abs() < 1e-4);
+    }
+
+    #[test]
+    fn non_finite_or_negative_delta_does_not_move() {
+        assert_eq!(official_update_ticks(f32::NAN), 0.0);
+        assert_eq!(official_update_ticks(f32::INFINITY), 0.0);
+        assert_eq!(official_update_ticks(-16.0), 0.0);
+    }
+
+    #[test]
+    fn output_flip_mirrors_each_scanline() {
+        let mut image = RenderImage {
+            width: 3,
+            height: 2,
+            rgba8: vec![
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                24,
+            ],
+        };
+        flip_rgba_horizontal(&mut image);
+        assert_eq!(
+            image.rgba8,
+            vec![
+                9, 10, 11, 12, 5, 6, 7, 8, 1, 2, 3, 4, 21, 22, 23, 24, 17, 18, 19, 20, 13, 14, 15,
+                16,
+            ]
+        );
     }
 }

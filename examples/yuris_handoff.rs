@@ -7,7 +7,7 @@
 
 use std::process::ExitCode;
 
-use yu_emote::player::{EMOTE_UPDATE_MS_CAP, EmoteDevice, EmoteDeviceOptions};
+use yu_emote::player::{EMOTE_UPDATE_MAX_DELTA_MS, EmoteDevice, EmoteDeviceOptions};
 use yu_emote::yuris::{Capability, EmoteArg, YurisEmote};
 
 fn sample() -> Option<Vec<u8>> {
@@ -63,9 +63,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         player.apply_yuris_emote(&animation, 16.0)?;
     }
 
-    // 16 ms per tick, capped like the official JS player.
+    // 16 ms per tick, using the official YU-RIS delta clock rules.
     for _ in 0..30 {
-        player.update_milliseconds_capped(16.0)?;
+        player.update_milliseconds(16.0)?;
     }
 
     let frame = player.render()?;
@@ -80,7 +80,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "skipped": report.skipped_variables,
             "playing": player.playing_timeline_count(),
             "animating": player.is_animating(),
-            "update_cap_ms": EMOTE_UPDATE_MS_CAP,
+            "update_max_delta_ms": EMOTE_UPDATE_MAX_DELTA_MS,
         }))?
     );
     Ok(())

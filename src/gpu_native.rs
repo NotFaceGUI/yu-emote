@@ -204,6 +204,8 @@ pub struct NativeRenderer {
     color_pipeline: wgpu::RenderPipeline,
     mask_pipeline: wgpu::RenderPipeline,
     final_pipeline: wgpu::RenderPipeline,
+    final_pipeline_flip: wgpu::RenderPipeline,
+    flip_x: bool,
     linear_sampler: wgpu::Sampler,
     nearest_sampler: wgpu::Sampler,
     white_mask: MaskTexture,
@@ -303,8 +305,21 @@ impl NativeRenderer {
             label: Some("yu-emote native shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
+        let flip_source = SHADER.replace(
+            "out.uv = vec2<f32>((position.x + 1.0) * 0.5, 1.0 - (position.y + 1.0) * 0.5);",
+            "out.uv = vec2<f32>(1.0 - (position.x + 1.0) * 0.5, 1.0 - (position.y + 1.0) * 0.5);",
+        );
+        debug_assert_ne!(
+            flip_source, SHADER,
+            "native flip shader replacement pattern drifted"
+        );
+        let shader_flip = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("yu-emote native flip shader"),
+            source: wgpu::ShaderSource::Wgsl(flip_source.into()),
+        });
         let color_pipeline = color_pipeline(&device, &mesh_pipeline_layout, &shader);
         let mask_pipeline = mask_pipeline(&device, &mesh_pipeline_layout, &shader);
+        let final_pipeline_flip = final_pipeline(&device, &final_pipeline_layout, &shader_flip);
         let final_pipeline = final_pipeline(&device, &final_pipeline_layout, &shader);
         let sampler = |filter: wgpu::FilterMode| {
             device.create_sampler(&wgpu::SamplerDescriptor {
@@ -329,6 +344,8 @@ impl NativeRenderer {
             color_pipeline,
             mask_pipeline,
             final_pipeline,
+            final_pipeline_flip,
+            flip_x: false,
             linear_sampler,
             nearest_sampler,
             white_mask,
@@ -342,6 +359,11 @@ impl NativeRenderer {
             premultiplied_view: None,
             premultiplied_size: [0, 0],
         }
+    }
+
+    /// Mirror the final unpremultiplied output horizontally.
+    pub fn set_flip_x(&mut self, flip_x: bool) {
+        self.flip_x = flip_x;
     }
 
     fn ensure_atlas(&mut self, plan: &Plan, index: u32) -> Result<(), NativeError> {
@@ -950,7 +972,11 @@ impl NativeRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.final_pipeline);
+            pass.set_pipeline(if self.flip_x {
+                &self.final_pipeline_flip
+            } else {
+                &self.final_pipeline
+            });
             pass.set_bind_group(0, &final_bind, &[]);
             pass.draw(0..3, 0..1);
         }
