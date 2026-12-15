@@ -139,6 +139,7 @@ fn main() {
         "ANDROID_NDK_ROOT",
         "ANDROID_NDK",
         "ANDROID_PLATFORM",
+        "YURIS_SERICA_STAGE_DIR",
     ] {
         println!("cargo:rerun-if-env-changed={variable}");
     }
@@ -202,14 +203,25 @@ fn main() {
         if let Some(parent) = runtime.parent() {
             println!("cargo:rustc-link-search=native={}", parent.display());
         }
-        // 固定拷到 target/<triple>/<profile>/libserica.so，供 build.sh 收进 jniLibs。
-        let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-        let profile_dir = out_dir
-            .ancestors()
-            .nth(3)
-            .expect("OUT_DIR has build profile ancestor")
-            .to_path_buf();
-        let staged = profile_dir.join("libserica.so");
+        // 暂存 libserica.so 供 build.sh 收进 jniLibs：优先用构建脚本给出的
+        // 专用目录，未设置时退回 target/<triple>/<profile>/libserica.so。
+        let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+        let abi = android_abi(&arch).unwrap_or_else(|| panic!("unsupported Android arch: {arch}"));
+        let staged = if let Ok(stage_dir) = env::var("YURIS_SERICA_STAGE_DIR") {
+            let dir = PathBuf::from(stage_dir).join(abi);
+            std::fs::create_dir_all(&dir).unwrap_or_else(|error| {
+                panic!("failed to create {}: {error}", dir.display())
+            });
+            dir.join("libserica.so")
+        } else {
+            let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+            let profile_dir = out_dir
+                .ancestors()
+                .nth(3)
+                .expect("OUT_DIR has build profile ancestor")
+                .to_path_buf();
+            profile_dir.join("libserica.so")
+        };
         std::fs::copy(&runtime, &staged).unwrap_or_else(|error| {
             panic!(
                 "failed to copy {} to {}: {error}",
